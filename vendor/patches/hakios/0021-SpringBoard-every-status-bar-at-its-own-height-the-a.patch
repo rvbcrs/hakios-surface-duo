@@ -1,0 +1,499 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: rvbcrs <11782065+rvbcrs@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 10:36:02 +0100
+Subject: [PATCH 21/48] SpringBoard: every status bar at its own height, the
+ app switcher's too
+
+On the iPhone Duo's inner display each status bar SpringBoard makes is as
+large as its window: SBStatusBarWindow's, and with an app open
+SBMainSwitcherWindow's. Its foreground view filled it, so the bar took
+every touch, first the home screen's and then every app's. The status
+bar wrapper's layout now keeps the bar at its intrinsic height (53.7
+points) at every layout, in any window, not only when SBStatusBarWindow
+gets its scene.
+
+The hooks that use CoreGraphics' rectangles and objc_msgSend move below
+the part of the file workbench/run.sh cuts out for
+springboard_remote_test. sb_hitlog=1 (diagnostic) also says which of
+SpringBoard's windows a finger that comes down is given to.
+---
+ userland/userland/src/inject_sb.c | 450 +++++++++++++++++-------------
+ 1 file changed, 249 insertions(+), 201 deletions(-)
+
+diff --git a/userland/userland/src/inject_sb.c b/userland/userland/src/inject_sb.c
+index b7266b23..56ed4643 100644
+--- a/userland/userland/src/inject_sb.c
++++ b/userland/userland/src/inject_sb.c
+@@ -757,207 +757,6 @@ switcher_wallpaper_overlay(id self, SEL selector)
+ 	}
+ }
+ 
+-/*
+- * The status bar of a display that turns as an iPad's does, on a phone: the iPhone Duo's inner display,
+- * screen type 0x20 (24B91020). Its window turns by the traits arbiter (SBTraitsParticipantRoleStatusBar),
+- * through UIKit, which turns a window only by its root view controller. -[SBStatusBarWindow setStatusBar:]
+- * gives it one (_SBStatusBarWindowRootViewController) when -_sbStatusBarWindowShouldRotate holds, which on a
+- * phone asks the window scene's sbhScreenType. UIKit makes the embedded display's status bar window and
+- * gives it its bar before SBWindowSceneStatusBarManager gives it SB-main: the bar asked without a scene, the
+- * window got no root view controller, and the status bar stayed upright on a turned home screen (20.12).
+- * Once the window has its scene the bar is given again, the way -setStatusBar: itself does it.
+- */
+-static void (*original_status_bar_scene_connected)(id self, SEL selector, id scene);
+-
+-/*
+- * The bar UIKit made for this window is as large as the window, and grows and shrinks with it (physical, 20.12:
+- * STUIStatusBar_Wrapper 951x669 on a 951x669 window). -setStatusBar: keeps its height, and STUIStatusBar answers a
+- * hit test with its foreground view wherever it is: the bar took every touch on the home screen. It is given its
+- * own height, its intrinsic one, and only its width follows the window.
+- */
+-static void
+-status_bar_to_its_height(id bar)
+-{
+-	CGRect was = ((CGRect (*)(id, SEL))objc_msgSend)(bar, sel_registerName("frame"));
+-	CGSize own = ((CGSize (*)(id, SEL))objc_msgSend)(bar, sel_registerName("intrinsicContentSize"));
+-	unsigned long mask = ((unsigned long (*)(id, SEL))objc_msgSend)(bar, sel_registerName("autoresizingMask"));
+-
+-	if (own.height <= 0 || own.height >= was.size.height) {
+-		say("hakios: the status bar %.0fx%.0f (mask %#lx), its own height %.1f: left as it is\n", was.size.width,
+-		    was.size.height, mask, own.height);
+-		return;
+-	}
+-	((void (*)(id, SEL, unsigned long))objc_msgSend)(bar, sel_registerName("setAutoresizingMask:"), 2 /* width */);
+-	((void (*)(id, SEL, CGRect))objc_msgSend)(bar, sel_registerName("setFrame:"),
+-	    (CGRect){{0, 0}, {was.size.width, own.height}});
+-	say("hakios: the status bar was %.0fx%.0f (mask %#lx), now %.0fx%.1f: touches below it reach the home screen\n",
+-	    was.size.width, was.size.height, mask, was.size.width, own.height);
+-}
+-
+-static void
+-status_bar_scene_connected(id self, SEL selector, id scene)
+-{
+-	SEL root = sel_registerName("rootViewController"), rotates = sel_registerName("_sbStatusBarWindowShouldRotate");
+-	SEL bar_get = sel_registerName("statusBar"), bar_set = sel_registerName("setStatusBar:");
+-	id bar;
+-
+-	original_status_bar_scene_connected(self, selector, scene);
+-	if (((id (*)(id, SEL))objc_msgSend)(self, root) == NULL && class_getInstanceMethod(object_getClass(self), rotates) &&
+-	    ((BOOL (*)(id, SEL))objc_msgSend)(self, rotates) &&
+-	    (bar = ((id (*)(id, SEL))objc_msgSend)(self, bar_get)) != NULL) {
+-		CFRetain(bar);
+-		((void (*)(id, SEL, id))objc_msgSend)(self, bar_set, NULL);
+-		((void (*)(id, SEL, id))objc_msgSend)(self, bar_set, bar);
+-		CFRelease(bar);
+-		say("hakios: the status bar given again, with its window's scene: its window turns (%s)\n",
+-		    ((id (*)(id, SEL))objc_msgSend)(self, root) != NULL ? "a root view controller" : "STILL none");
+-		status_bar_to_its_height(bar);
+-	}
+-}
+-
+-/* ponytail: DIAGNOSTIC, boot-arg sb_hitlog=1: what in the status bar window takes a touch (20.12: UIKit gave every
+- * touch on the home screen to SBStatusBarWindow). 40 lines at most. */
+-static bool boot_arg_is_set(const char *word);
+-static id (*original_status_bar_hit_test)(id self, SEL selector, CGPoint point, id event);
+-
+-static id
+-status_bar_hit_test(id self, SEL selector, CGPoint point, id event)
+-{
+-	static int on = -1;
+-	static unsigned told;
+-	id hit = original_status_bar_hit_test(self, selector, point, event);
+-
+-	if (on < 0) {
+-		on = boot_arg_is_set("sb_hitlog=1");
+-	}
+-	if (on && hit != NULL && event != NULL && told < 40) {
+-		SEL bounds = sel_registerName("bounds"), frame = sel_registerName("frame"), up = sel_registerName("superview");
+-		CGRect b = ((CGRect (*)(id, SEL))objc_msgSend)(self, bounds);
+-		CGRect f = ((CGRect (*)(id, SEL, CGRect, id))objc_msgSend)(hit, sel_registerName("convertRect:toView:"),
+-		    ((CGRect (*)(id, SEL))objc_msgSend)(hit, bounds), self);
+-		id above = ((id (*)(id, SEL))objc_msgSend)(hit, up);
+-		id bar = ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("statusBar"));
+-		CGRect bf = bar ? ((CGRect (*)(id, SEL))objc_msgSend)(bar, frame) : (CGRect){{0, 0}, {0, 0}};
+-
+-		told++;
+-		say("hakios: sb_hitlog: at %.1f,%.1f of %.0fx%.0f: %s (in %s) at %.1f,%.1f %.1fx%.1f, interaction %d; bar %s "
+-		    "at %.1f,%.1f %.1fx%.1f\n", point.x, point.y, b.size.width, b.size.height, object_getClassName(hit),
+-		    above ? object_getClassName(above) : "-", f.origin.x, f.origin.y, f.size.width, f.size.height,
+-		    ((BOOL (*)(id, SEL))objc_msgSend)(hit, sel_registerName("isUserInteractionEnabled")),
+-		    bar ? object_getClassName(bar) : "none", bf.origin.x, bf.origin.y, bf.size.width, bf.size.height);
+-	}
+-	return hit;
+-}
+-
+-/*
+- * THE IPHONE DUO'S INNER DISPLAY AS THE ONLY DISPLAY (24B91020): its content mode, without which no touch arrives.
+- *
+- * SpringBoard's content mode coordinator makes one window scene the primary one. Its resolver
+- * (SBFDisplayContentModeResolver) is ready for an inner display (surface type 2) only once a cover display
+- * (surface type 1) is there too, and a phone with one screen has none: no primary window scene, no content mode.
+- * Two things then go wrong (physical, 20.12):
+- *   - -[SBWindowSceneAuxiliaryContentController _updateAuxiliaryContent...] hides its window (alpha 0) only in
+- *     content mode 2. Without one, SBWindowSceneAuxiliaryContentWindow stays over the whole screen, clear and
+- *     opaque to touches (-pointInside: is alpha > 0): backboardd's hit test gave every touch to it, UIKit sent
+- *     every one to it, and nothing on the home screen answered a finger.
+- *   - -[SpringBoard _notePipelineManagerChangedInterfaceOrientation:...] skips a scene that is not the primary
+- *     one, so the active interface orientation stayed 1 under a landscape home screen.
+- * So when the resolver starts on a lone inner display it is given what a real iPhone Duo's hinge says when the
+- * phone lies open, and made ready; the interface orientation it skipped is then given again. With the probe
+- * (hakios/epsilon/probe in iOSDUO) this gave a primary window scene, content mode 2 and orientation 4.
+- */
+-static void (*original_start_resolving)(id self, SEL selector, id display);
+-static void (*original_note_interface_orientation)(id self, SEL selector, long orientation, id scene, double duration,
+-    BOOL force, id message);
+-static long noted_orientation;
+-static id noted_scene;
+-
+-static BOOL hinge_yes(__unused id self, __unused SEL selector) { return YES; }
+-static BOOL hinge_no(__unused id self, __unused SEL selector) { return NO; }
+-static long hinge_state(__unused id self, __unused SEL selector) { return 1; }
+-static float hinge_degrees(__unused id self, __unused SEL selector) { return 180; }
+-static float hinge_still(__unused id self, __unused SEL selector) { return 0; }
+-static float hinge_progress(__unused id self, __unused SEL selector) { return 1; }
+-
+-/* CoreMotion's hinge angle as -[SBFDevicePoseProvider _handleAngle:] reads it: 180 degrees, open flat */
+-static id
+-hinge_open_flat(void)
+-{
+-	static Class cls;
+-
+-	if (cls == NULL && (cls = objc_allocateClassPair(objc_getClass("NSObject"), "HakiosHingeAngle", 0)) != NULL) {
+-		class_addMethod(cls, sel_registerName("sbf_isSynthetic"), (IMP)hinge_no, "B@:");
+-		class_addMethod(cls, sel_registerName("isAngleValid"), (IMP)hinge_yes, "B@:");
+-		class_addMethod(cls, sel_registerName("isVelocityValid"), (IMP)hinge_no, "B@:");
+-		class_addMethod(cls, sel_registerName("state"), (IMP)hinge_state, "q@:");
+-		class_addMethod(cls, sel_registerName("angleDegrees"), (IMP)hinge_degrees, "f@:");
+-		class_addMethod(cls, sel_registerName("mechanicalAngleDegrees"), (IMP)hinge_degrees, "f@:");
+-		class_addMethod(cls, sel_registerName("velocityDegreesPerSeconds"), (IMP)hinge_still, "f@:");
+-		class_addMethod(cls, sel_registerName("progress"), (IMP)hinge_progress, "f@:");
+-		objc_registerClassPair(cls);
+-	}
+-	return cls == NULL ? NULL : ((id (*)(id, SEL))objc_msgSend)((id)cls, sel_registerName("new"));
+-}
+-
+-static void
+-note_interface_orientation(id self, SEL selector, long orientation, id scene, double duration, BOOL force, id message)
+-{
+-	noted_orientation = orientation;
+-	noted_scene = scene;
+-	original_note_interface_orientation(self, selector, orientation, scene, duration, force, message);
+-}
+-
+-/* the interface orientation SpringBoard skipped while the scene was not primary, given again once it is */
+-static void
+-replay_interface_orientation(int tries)
+-{
+-	SEL app_get = sel_registerName("sharedApplication"), coordinator_get = sel_registerName("displayContentModeCoordinator");
+-	id app = ((id (*)(id, SEL))objc_msgSend)((id)objc_getClass("UIApplication"), app_get);
+-	id coordinator = app != NULL && class_getInstanceMethod(object_getClass(app), coordinator_get) ?
+-	    ((id (*)(id, SEL))objc_msgSend)(app, coordinator_get) : NULL;
+-	id primary = coordinator ? ((id (*)(id, SEL))objc_msgSend)(coordinator, sel_registerName("primaryWindowScene")) : NULL;
+-
+-	if (noted_scene == NULL || primary != noted_scene) {
+-		if (tries > 0) {
+-			dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+-				replay_interface_orientation(tries - 1);
+-			});
+-		} else {
+-			say("hakios: the inner display: the window scene %p did not become the primary one (%p)\n",
+-			    (void *)noted_scene, (void *)primary);
+-		}
+-		return;
+-	}
+-	say("hakios: the inner display is the primary window scene: interface orientation %ld given again\n",
+-	    noted_orientation);
+-	original_note_interface_orientation(app,
+-	    sel_registerName("_notePipelineManagerChangedInterfaceOrientation:onWindowScene:duration:force:logMessage:"),
+-	    noted_orientation, noted_scene, 0, YES, (id)CFSTR("hakios: the window scene became primary"));
+-}
+-
+-static void
+-start_resolving(id self, SEL selector, id display)
+-{
+-	/* 24B91020's SBFDisplayContentModeResolver: its pose provider at +0x30, _isReadyToResolve at +0x40 */
+-	BOOL *ready = (BOOL *)self + 0x40;
+-	id poses = *(id *)((char *)self + 0x30);
+-	SEL surface = sel_registerName("surfaceType"), angle = sel_registerName("_handleAngle:");
+-	id hinge;
+-
+-	original_start_resolving(self, selector, display);
+-	if (*ready || !class_getInstanceMethod(object_getClass(display), surface) ||
+-	    ((long (*)(id, SEL))objc_msgSend)(display, surface) != 2 || original_note_interface_orientation == NULL ||
+-	    poses == NULL || !class_getInstanceMethod(object_getClass(poses), angle) || (hinge = hinge_open_flat()) == NULL) {
+-		return;
+-	}
+-	/* ponytail: always open flat. The Surface Duo has a hinge sensor: its angle belongs here when the fold matters. */
+-	((void (*)(id, SEL, id))objc_msgSend)(poses, angle, hinge);
+-	*ready = YES;
+-	((void (*)(id, SEL))objc_msgSend)(self, sel_registerName("_updateResolvedContentModesForDisplays"));
+-	say("hakios: the inner display alone: the content mode resolver given an open hinge and made ready\n");
+-	replay_interface_orientation(10);
+-}
+-
+ /*
+  * SIRI'S ORB, which is where SpringBoard dies on this port.
+  *
+@@ -2108,6 +1907,249 @@ sb_clip_hold_install(void)
+ 	method_setImplementation(m, (IMP)sb_add_modifier);
+ }
+ 
++/*
++ * (The hooks from here to hakios_springboard_init() are below the part of this file workbench/run.sh cuts out for
++ * springboard_remote_test, "from its SEND macros to Control Center's fades": they use CoreGraphics' rectangles and
++ * objc_msgSend itself, which that test's runtime does not have.)
++ */
++/*
++ * The status bar of a display that turns as an iPad's does, on a phone: the iPhone Duo's inner display,
++ * screen type 0x20 (24B91020). Its window turns by the traits arbiter (SBTraitsParticipantRoleStatusBar),
++ * through UIKit, which turns a window only by its root view controller. -[SBStatusBarWindow setStatusBar:]
++ * gives it one (_SBStatusBarWindowRootViewController) when -_sbStatusBarWindowShouldRotate holds, which on a
++ * phone asks the window scene's sbhScreenType. UIKit makes the embedded display's status bar window and
++ * gives it its bar before SBWindowSceneStatusBarManager gives it SB-main: the bar asked without a scene, the
++ * window got no root view controller, and the status bar stayed upright on a turned home screen (20.12).
++ * Once the window has its scene the bar is given again, the way -setStatusBar: itself does it.
++ */
++static void (*original_status_bar_scene_connected)(id self, SEL selector, id scene);
++
++/*
++ * Every status bar SpringBoard makes on this display is as large as the window it is in, and grows and shrinks with it:
++ * SBStatusBarWindow's (669x951 on its 669x951 window) and, with an app open, SBMainSwitcherWindow's (physical, 20.12).
++ * Its foreground view fills it. backboardd sends a touch to the context whose layer is on top at that point, so the bar
++ * took every touch: first the home screen's, then every app's (a hit test in UIKit alone sends it nowhere else).
++ * A status bar is kept at its own height, its intrinsic one (53.7 points here), at every layout.
++ * ponytail: where the window-sized frame comes from is not found; this is the height it should have had.
++ */
++static void (*original_status_bar_wrapper_layout)(id self, SEL selector);
++
++static void
++status_bar_wrapper_layout(id self, SEL selector)
++{
++	static int told;
++	CGRect was = ((CGRect (*)(id, SEL))objc_msgSend)(self, sel_registerName("frame"));
++	CGSize own = ((CGSize (*)(id, SEL))objc_msgSend)(self, sel_registerName("intrinsicContentSize"));
++
++	if (own.height > 0 && was.size.height > own.height) {
++		((void (*)(id, SEL, CGRect))objc_msgSend)(self, sel_registerName("setFrame:"),
++		    (CGRect){was.origin, {was.size.width, own.height}});
++		if (told++ < 12) {
++			id window = ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("window"));
++			say("hakios: a status bar was %.0fx%.0f in %s, now %.0fx%.1f: touches below it reach the window\n",
++			    was.size.width, was.size.height, window ? object_getClassName(window) : "no window", was.size.width,
++			    own.height);
++		}
++	}
++	original_status_bar_wrapper_layout(self, selector);
++}
++
++static void
++status_bar_scene_connected(id self, SEL selector, id scene)
++{
++	SEL root = sel_registerName("rootViewController"), rotates = sel_registerName("_sbStatusBarWindowShouldRotate");
++	SEL bar_get = sel_registerName("statusBar"), bar_set = sel_registerName("setStatusBar:");
++	id bar;
++
++	original_status_bar_scene_connected(self, selector, scene);
++	if (((id (*)(id, SEL))objc_msgSend)(self, root) == NULL && class_getInstanceMethod(object_getClass(self), rotates) &&
++	    ((BOOL (*)(id, SEL))objc_msgSend)(self, rotates) &&
++	    (bar = ((id (*)(id, SEL))objc_msgSend)(self, bar_get)) != NULL) {
++		CFRetain(bar);
++		((void (*)(id, SEL, id))objc_msgSend)(self, bar_set, NULL);
++		((void (*)(id, SEL, id))objc_msgSend)(self, bar_set, bar);
++		CFRelease(bar);
++		say("hakios: the status bar given again, with its window's scene: its window turns (%s)\n",
++		    ((id (*)(id, SEL))objc_msgSend)(self, root) != NULL ? "a root view controller" : "STILL none");
++	}
++}
++
++/* ponytail: DIAGNOSTIC, boot-arg sb_hitlog=1: what in the status bar window takes a touch (20.12: UIKit gave every
++ * touch on the home screen to SBStatusBarWindow). 40 lines at most. */
++static bool boot_arg_is_set(const char *word);
++static id (*original_status_bar_hit_test)(id self, SEL selector, CGPoint point, id event);
++
++static id
++status_bar_hit_test(id self, SEL selector, CGPoint point, id event)
++{
++	static int on = -1;
++	static unsigned told;
++	id hit = original_status_bar_hit_test(self, selector, point, event);
++
++	if (on < 0) {
++		on = boot_arg_is_set("sb_hitlog=1");
++	}
++	if (on && hit != NULL && event != NULL && told < 40) {
++		SEL bounds = sel_registerName("bounds"), frame = sel_registerName("frame"), up = sel_registerName("superview");
++		CGRect b = ((CGRect (*)(id, SEL))objc_msgSend)(self, bounds);
++		CGRect f = ((CGRect (*)(id, SEL, CGRect, id))objc_msgSend)(hit, sel_registerName("convertRect:toView:"),
++		    ((CGRect (*)(id, SEL))objc_msgSend)(hit, bounds), self);
++		id above = ((id (*)(id, SEL))objc_msgSend)(hit, up);
++		id bar = ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("statusBar"));
++		CGRect bf = bar ? ((CGRect (*)(id, SEL))objc_msgSend)(bar, frame) : (CGRect){{0, 0}, {0, 0}};
++
++		told++;
++		say("hakios: sb_hitlog: at %.1f,%.1f of %.0fx%.0f: %s (in %s) at %.1f,%.1f %.1fx%.1f, interaction %d; bar %s "
++		    "at %.1f,%.1f %.1fx%.1f\n", point.x, point.y, b.size.width, b.size.height, object_getClassName(hit),
++		    above ? object_getClassName(above) : "-", f.origin.x, f.origin.y, f.size.width, f.size.height,
++		    ((BOOL (*)(id, SEL))objc_msgSend)(hit, sel_registerName("isUserInteractionEnabled")),
++		    bar ? object_getClassName(bar) : "none", bf.origin.x, bf.origin.y, bf.size.width, bf.size.height);
++	}
++	return hit;
++}
++
++/* ponytail: DIAGNOSTIC, boot-arg sb_hitlog=1 too: which of SpringBoard's windows a finger that comes down is given to
++ * (20.12: with an app open, backboardd gave every touch to SpringBoard and none to the app). 80 lines at most. */
++static void (*original_window_send_event)(id self, SEL selector, id event);
++
++static void
++window_send_event(id self, SEL selector, id event)
++{
++	static int on = -1;
++	static unsigned told;
++
++	if (on < 0) {
++		on = boot_arg_is_set("sb_hitlog=1");
++	}
++	if (on && told < 80 && ((long (*)(id, SEL))objc_msgSend)(event, sel_registerName("type")) == 0) {
++		id touches = ((id (*)(id, SEL))objc_msgSend)(event, sel_registerName("allTouches"));
++		id touch = ((id (*)(id, SEL))objc_msgSend)(touches, sel_registerName("anyObject"));
++
++		if (touch != NULL && ((long (*)(id, SEL))objc_msgSend)(touch, sel_registerName("phase")) == 0) {
++			CGPoint at = ((CGPoint (*)(id, SEL, id))objc_msgSend)(touch, sel_registerName("locationInView:"), self);
++			CGRect b = ((CGRect (*)(id, SEL))objc_msgSend)(self, sel_registerName("bounds"));
++			id view = ((id (*)(id, SEL))objc_msgSend)(touch, sel_registerName("view"));
++
++			told++;
++			say("hakios: sb_hitlog: down at %.1f,%.1f in %s (%.0fx%.0f, alpha %.2f, level %.0f) on %s\n", at.x, at.y,
++			    object_getClassName(self), b.size.width, b.size.height,
++			    ((double (*)(id, SEL))objc_msgSend)(self, sel_registerName("alpha")),
++			    ((double (*)(id, SEL))objc_msgSend)(self, sel_registerName("windowLevel")),
++			    view ? object_getClassName(view) : "no view");
++		}
++	}
++	original_window_send_event(self, selector, event);
++}
++
++/*
++ * THE IPHONE DUO'S INNER DISPLAY AS THE ONLY DISPLAY (24B91020): its content mode, without which no touch arrives.
++ *
++ * SpringBoard's content mode coordinator makes one window scene the primary one. Its resolver
++ * (SBFDisplayContentModeResolver) is ready for an inner display (surface type 2) only once a cover display
++ * (surface type 1) is there too, and a phone with one screen has none: no primary window scene, no content mode.
++ * Two things then go wrong (physical, 20.12):
++ *   - -[SBWindowSceneAuxiliaryContentController _updateAuxiliaryContent...] hides its window (alpha 0) only in
++ *     content mode 2. Without one, SBWindowSceneAuxiliaryContentWindow stays over the whole screen, clear and
++ *     opaque to touches (-pointInside: is alpha > 0): backboardd's hit test gave every touch to it, UIKit sent
++ *     every one to it, and nothing on the home screen answered a finger.
++ *   - -[SpringBoard _notePipelineManagerChangedInterfaceOrientation:...] skips a scene that is not the primary
++ *     one, so the active interface orientation stayed 1 under a landscape home screen.
++ * So when the resolver starts on a lone inner display it is given what a real iPhone Duo's hinge says when the
++ * phone lies open, and made ready; the interface orientation it skipped is then given again. With the probe
++ * (hakios/epsilon/probe in iOSDUO) this gave a primary window scene, content mode 2 and orientation 4.
++ */
++static void (*original_start_resolving)(id self, SEL selector, id display);
++static void (*original_note_interface_orientation)(id self, SEL selector, long orientation, id scene, double duration,
++    BOOL force, id message);
++static long noted_orientation;
++static id noted_scene;
++
++static BOOL hinge_yes(__unused id self, __unused SEL selector) { return YES; }
++static BOOL hinge_no(__unused id self, __unused SEL selector) { return NO; }
++static long hinge_state(__unused id self, __unused SEL selector) { return 1; }
++static float hinge_degrees(__unused id self, __unused SEL selector) { return 180; }
++static float hinge_still(__unused id self, __unused SEL selector) { return 0; }
++static float hinge_progress(__unused id self, __unused SEL selector) { return 1; }
++
++/* CoreMotion's hinge angle as -[SBFDevicePoseProvider _handleAngle:] reads it: 180 degrees, open flat */
++static id
++hinge_open_flat(void)
++{
++	static Class cls;
++
++	if (cls == NULL && (cls = objc_allocateClassPair(objc_getClass("NSObject"), "HakiosHingeAngle", 0)) != NULL) {
++		class_addMethod(cls, sel_registerName("sbf_isSynthetic"), (IMP)hinge_no, "B@:");
++		class_addMethod(cls, sel_registerName("isAngleValid"), (IMP)hinge_yes, "B@:");
++		class_addMethod(cls, sel_registerName("isVelocityValid"), (IMP)hinge_no, "B@:");
++		class_addMethod(cls, sel_registerName("state"), (IMP)hinge_state, "q@:");
++		class_addMethod(cls, sel_registerName("angleDegrees"), (IMP)hinge_degrees, "f@:");
++		class_addMethod(cls, sel_registerName("mechanicalAngleDegrees"), (IMP)hinge_degrees, "f@:");
++		class_addMethod(cls, sel_registerName("velocityDegreesPerSeconds"), (IMP)hinge_still, "f@:");
++		class_addMethod(cls, sel_registerName("progress"), (IMP)hinge_progress, "f@:");
++		objc_registerClassPair(cls);
++	}
++	return cls == NULL ? NULL : ((id (*)(id, SEL))objc_msgSend)((id)cls, sel_registerName("new"));
++}
++
++static void
++note_interface_orientation(id self, SEL selector, long orientation, id scene, double duration, BOOL force, id message)
++{
++	noted_orientation = orientation;
++	noted_scene = scene;
++	original_note_interface_orientation(self, selector, orientation, scene, duration, force, message);
++}
++
++/* the interface orientation SpringBoard skipped while the scene was not primary, given again once it is */
++static void
++replay_interface_orientation(int tries)
++{
++	SEL app_get = sel_registerName("sharedApplication"), coordinator_get = sel_registerName("displayContentModeCoordinator");
++	id app = ((id (*)(id, SEL))objc_msgSend)((id)objc_getClass("UIApplication"), app_get);
++	id coordinator = app != NULL && class_getInstanceMethod(object_getClass(app), coordinator_get) ?
++	    ((id (*)(id, SEL))objc_msgSend)(app, coordinator_get) : NULL;
++	id primary = coordinator ? ((id (*)(id, SEL))objc_msgSend)(coordinator, sel_registerName("primaryWindowScene")) : NULL;
++
++	if (noted_scene == NULL || primary != noted_scene) {
++		if (tries > 0) {
++			dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), ^{
++				replay_interface_orientation(tries - 1);
++			});
++		} else {
++			say("hakios: the inner display: the window scene %p did not become the primary one (%p)\n",
++			    (void *)noted_scene, (void *)primary);
++		}
++		return;
++	}
++	say("hakios: the inner display is the primary window scene: interface orientation %ld given again\n",
++	    noted_orientation);
++	original_note_interface_orientation(app,
++	    sel_registerName("_notePipelineManagerChangedInterfaceOrientation:onWindowScene:duration:force:logMessage:"),
++	    noted_orientation, noted_scene, 0, YES, (id)CFSTR("hakios: the window scene became primary"));
++}
++
++static void
++start_resolving(id self, SEL selector, id display)
++{
++	/* 24B91020's SBFDisplayContentModeResolver: its pose provider at +0x30, _isReadyToResolve at +0x40 */
++	BOOL *ready = (BOOL *)self + 0x40;
++	id poses = *(id *)((char *)self + 0x30);
++	SEL surface = sel_registerName("surfaceType"), angle = sel_registerName("_handleAngle:");
++	id hinge;
++
++	original_start_resolving(self, selector, display);
++	if (*ready || !class_getInstanceMethod(object_getClass(display), surface) ||
++	    ((long (*)(id, SEL))objc_msgSend)(display, surface) != 2 || original_note_interface_orientation == NULL ||
++	    poses == NULL || !class_getInstanceMethod(object_getClass(poses), angle) || (hinge = hinge_open_flat()) == NULL) {
++		return;
++	}
++	/* ponytail: always open flat. The Surface Duo has a hinge sensor: its angle belongs here when the fold matters. */
++	((void (*)(id, SEL, id))objc_msgSend)(poses, angle, hinge);
++	*ready = YES;
++	((void (*)(id, SEL))objc_msgSend)(self, sel_registerName("_updateResolvedContentModesForDisplays"));
++	say("hakios: the inner display alone: the content mode resolver given an open hinge and made ready\n");
++	replay_interface_orientation(10);
++}
++
+ __attribute__((constructor))
+ static void
+ hakios_springboard_init(void)
+@@ -2197,8 +2239,14 @@ hakios_springboard_init(void)
+ 	    (IMP)switcher_wallpaper_overlay, (IMP *)&original_switcher_wallpaper_overlay);
+ 	replace_method("SBStatusBarWindow", "windowSceneDidConnect:", 0x225717a64UL /* 24B91020 */,
+ 	    (IMP)status_bar_scene_connected, (IMP *)&original_status_bar_scene_connected);
++	replace_method("STUIStatusBar_Wrapper", "layoutSubviews", 0x2247dd8b8UL /* SystemStatusUI 24B91020 */,
++	    (IMP)status_bar_wrapper_layout, (IMP *)&original_status_bar_wrapper_layout);
+ 	replace_method("SBStatusBarWindow", "hitTest:withEvent:", 0x22500ea08UL /* 24B91020 */, (IMP)status_bar_hit_test,
+ 	    (IMP *)&original_status_bar_hit_test);
++	if (boot_arg_is_set("sb_hitlog=1")) {
++		replace_method("UIWindow", "sendEvent:", 0x1847bdb14UL /* UIKitCore 24B91020 */, (IMP)window_send_event,
++		    (IMP *)&original_window_send_event);
++	}
+ 	if (replace_method("SpringBoard", "_notePipelineManagerChangedInterfaceOrientation:onWindowScene:duration:force:logMessage:",
+ 	    0x2251c277cUL /* 24B91020 */, (IMP)note_interface_orientation, (IMP *)&original_note_interface_orientation)) {
+ 		replace_method("SBFDisplayContentModeResolver", "_startResolvingContentModeOfDisplay:", 0x1bb41ac1cUL /* 24B91020 */,

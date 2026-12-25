@@ -1,0 +1,112 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: rvbcrs <11782065+rvbcrs@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 22:19:26 +0100
+Subject: [PATCH 09/48] pacstrip: ARMv9.5 PAuth_LR (the iPhone Duo's cache)
+
+The iPhone19,4 dyld cache signs almost every return with PAuth_LR: in 27.2 24B91020,
+6.97 million RETA*SPPC and 14.2 million PAC*SPPC/AUT*SPPC words. A core without PAuth
+(the SM8150's A76) cannot run them. They rewrite 1:1 like their ARMv8.3 counterparts:
+RETA*SPPC #label and RETA*SPPCR Xm to RET; PAC*SPPC, PACNBI*SPPC, AUTI*SPPC #label,
+AUTI*SPPCR Xn and the *171615 forms to NOP. Encodings as clang -march=armv9.5-a+pauth-lr
+assembles them; the test checks each, high registers included, and two unallocated
+neighbours that must stay.
+---
+ arch/arm64/tools/pacstrip.c    | 26 +++++++++++++++++++++++++-
+ workbench/darwin_tools_test.py | 26 ++++++++++++++++++++++++++
+ 2 files changed, 51 insertions(+), 1 deletion(-)
+
+diff --git a/arch/arm64/tools/pacstrip.c b/arch/arm64/tools/pacstrip.c
+index 00ea927c..cc026a4a 100644
+--- a/arch/arm64/tools/pacstrip.c
++++ b/arch/arm64/tools/pacstrip.c
+@@ -34,6 +34,11 @@
+  *   LDRAA/LDRAB Xt,[Xn,#off]!        -> LDR Xt,[Xn,#off]! (-256..248)
+  *   LDAPUR{B,H,,} Rt,[Xn,#0]         -> LDAPR{B,H,,} Rt,[Xn]
+  *   STLUR{B,H,,} Rt,[Xn,#0]          -> STLR{B,H,,} Rt,[Xn]
++ *   PAuth_LR (ARMv9.5, the iPhone Duo's cache signs almost every return with it):
++ *   RETAASPPC/RETABSPPC #label, RETAASPPCR/RETABSPPCR Xm -> RET
++ *   PACIASPPC/PACIBSPPC, PACNBIASPPC/PACNBIBSPPC, AUTIASPPC/AUTIBSPPC #label,
++ *   AUTIASPPCR/AUTIBSPPCR Xn, PACIA171615/PACIB171615, AUTIA171615/AUTIB171615 -> NOP
++ *                                    (they sign or check LR or X17 in place: identity without PAC)
+  * Hint-space PAC (PACIBSP, AUTIBSP, XPACLRI, *1716, ...) are NOPs on ARMv8.2 and stay. Everything
+  * else such a CPU cannot execute is counted as left over (for the kernel's EL0 emulator), per class and
+  * per image. Data words inside code sections that happen to match are rewritten too (upper bound).
+@@ -66,7 +71,7 @@
+ 
+ enum {
+ 	R_RETA, R_BRA, R_BLRA, R_BRAZ, R_BLRAZ, R_PACAUT, R_XPAC, R_PACGA,
+-	R_LDRA_LDR, R_LDRA_LDUR, R_LDRA_PRE, R_LDAPUR0, R_STLUR0,
++	R_LDRA_LDR, R_LDRA_LDUR, R_LDRA_PRE, R_LDAPUR0, R_STLUR0, R_PLR_RET, R_PLR_NOP,
+ 	NREW
+ };
+ static const char *const rew_name[NREW] = {
+@@ -83,6 +88,8 @@ static const char *const rew_name[NREW] = {
+ 	"LDRAA/LDRAB ! #-256..248 -> LDR pre-index",
+ 	"LDAPUR{B,H,W,X} #0 -> LDAPR",
+ 	"STLUR{B,H,W,X} #0 -> STLR",
++	"RETA*SPPC #label, RETA*SPPCR Xm (PAuth_LR) -> RET",
++	"PAC*SPPC, AUT*SPPC(R), *171615 (PAuth_LR) -> NOP",
+ };
+ 
+ /* left over: what such a CPU cannot execute and pacstrip cannot rewrite */
+@@ -137,6 +144,23 @@ classify(uint32_t x, uint32_t *out)
+ 		*out = 0xd65f03c0u;
+ 		return R_RETA;
+ 	}
++	/* PAuth_LR, encodings as clang -march=armv9.5-a+pauth-lr assembles them */
++	if ((x & 0xfffffbe0u) == 0xd65f0be0u || (x & 0xffc0001fu) == 0x5500001fu) {
++		*out = 0xd65f03c0u; /* RETAASPPCR/RETABSPPCR Xm (Xm 31 is RETAA/RETAB above), RETAASPPC/RETABSPPC */
++		return R_PLR_RET;
++	}
++	switch (x) {
++	case 0xdac1a3feu: case 0xdac1a7feu: /* PACIASPPC, PACIBSPPC */
++	case 0xdac183feu: case 0xdac187feu: /* PACNBIASPPC, PACNBIBSPPC */
++	case 0xdac18bfeu: case 0xdac18ffeu: /* PACIA171615, PACIB171615 */
++	case 0xdac1bbfeu: case 0xdac1bffeu: /* AUTIA171615, AUTIB171615 */
++		*out = NOP;
++		return R_PLR_NOP;
++	}
++	if ((x & 0xfffff81fu) == 0xdac1901eu || (x & 0xffc0001fu) == 0xf380001fu) {
++		*out = NOP; /* AUTIASPPCR/AUTIBSPPCR Xn, AUTIASPPC/AUTIBSPPC #label */
++		return R_PLR_NOP;
++	}
+ 	if ((x & 0xfffff800u) == 0xd71f0800u) {
+ 		*out = 0xd61f0000u | rn << 5;
+ 		return R_BRA;
+diff --git a/workbench/darwin_tools_test.py b/workbench/darwin_tools_test.py
+index 5636fb22..65116fc8 100644
+--- a/workbench/darwin_tools_test.py
++++ b/workbench/darwin_tools_test.py
+@@ -140,6 +140,32 @@ class Pacstrip(unittest.TestCase):
+             for name in ('mkimage26', 'fips26'):
+                 self.assertEqual(load(name).PACSTRIP, '/elsewhere/pacstrip', name)
+ 
++    def test_pauth_lr_words(self):
++        """ARMv9.5 PAuth_LR, as clang -march=armv9.5-a+pauth-lr assembles it (the iPhone Duo's cache)"""
++        with tempfile.TemporaryDirectory() as d:
++            exe = Path(d) / 'pacstrip'
++            flags = []
++            for prefix in ('/opt/homebrew/opt/openssl@3', '/usr/local/opt/openssl@3'):
++                if os.path.isdir(prefix):
++                    flags = [f'-I{prefix}/include', f'-L{prefix}/lib']
++            if subprocess.run(['cc', '-O2', *flags, '-o', exe, ROOT / 'arch/arm64/tools/pacstrip.c', '-lcrypto'],
++                              capture_output=True).returncode:
++                self.skipTest('pacstrip does not build here (cc, libcrypto)')
++            ret, nop = 'd65f03c0', 'd503201f'
++            words = {
++                'dac1a3fe': nop, 'dac1a7fe': nop,   # PACIASPPC, PACIBSPPC
++                'dac183fe': nop, 'dac187fe': nop,   # PACNBIASPPC, PACNBIBSPPC
++                'dac1907e': nop, 'dac197de': nop,   # AUTIASPPCR x3, AUTIBSPPCR x30
++                'f38000df': nop, 'f3a000ff': nop,   # AUTIASPPC, AUTIBSPPC #label
++                'dac18bfe': nop, 'dac18ffe': nop, 'dac1bbfe': nop, 'dac1bffe': nop,   # PAC/AUT IA/IB 171615
++                '5500011f': ret, '552003bf': ret,   # RETAASPPC, RETABSPPC #label
++                'd65f0bf0': ret, 'd65f0ffe': ret,   # RETAASPPCR x16, RETABSPPCR x30
++                'dac19bfe': '-', 'dac1abfe': '-',   # unallocated neighbours stay
++            }
++            out = subprocess.run([exe, 'word', *words], capture_output=True, text=True, check=True).stdout
++            got = {line.split()[0]: line.split()[1] for line in out.splitlines()}
++            self.assertEqual(got, words)
++
+ 
+ class Fips26(unittest.TestCase):
+     """with a pacstrip that writes down what it was asked"""

@@ -1,0 +1,1727 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: rvbcrs <11782065+rvbcrs@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 00:31:06 +0100
+Subject: [PATCH 04/48] drivers/board/spihid: Microsoft HID-over-SPI touch
+ digitizer (Surface Duo)
+
+The Surface Duo 1's digitizer for both panels: Microsoft's HID-over-SPI
+v0.9 on a serial engine as SPI (board/geni_spi.h). Feature
+"touch-spi-hid", CONFIG_TOUCH_SPI_HID, started from
+touch_controller_init() only on a board that lists the feature and only
+with touchscreen=1; touchscreen=-1 only looks. Written from
+doctor69/epsilonOS package/EpsilonTouchProbe.cpp (BSD-2-Clause-Patent),
+whose handshake was seen to work on the phone; the fields' names are
+those of Microsoft's Linux driver, none of its code.
+
+The driver switches no supply (the controller's 1.8 V is the storage's
+as well), never reads or configures the interrupt pin (a report is
+looked for by reading an input's header) and drops no clock vote. On a
+failure and at the run's end: reset low, the wake pin back to 2 mA
+pulled down, the bus's pins as found.
+
+touch { } for this feature: io-supply is no longer asked of every touch
+driver (Goodix and FT3658U still need it), votes may be three on a SoC
+without the wrapper's two core clocks (SM8150), analog-enable is the
+wake pin, and coordinates-min with coordinates say which part of the
+controller's range a picture covers that does not fill the panel.
+
+The protocol (board/spihid_protocol.h) passes
+workbench/touch_spihid_test.c on a host. The driver compiles for the
+kernel and has not been seen to work on a phone.
+---
+ CHANGELOG.md                              |  12 +
+ Documentation/boot-args.md                |  10 +-
+ Documentation/drivers.md                  |   2 +
+ Documentation/features.md                 |   5 +
+ Documentation/kconfig.md                  |   2 +-
+ MAINTAINERS                               |   5 +-
+ arch/arm64/boot/dts/_template/board.dts   |  15 +-
+ arch/arm64/configs/kconfig/bringup.config |   1 +
+ arch/arm64/configs/kconfig/qemu.config    |   1 +
+ arch/arm64/kernel/loader_return.c         |   2 +
+ drivers/board/Kconfig                     |   9 +
+ drivers/board/board.h                     |  13 +-
+ drivers/board/drivers.c                   |   6 +
+ drivers/board/spihid.c                    | 675 ++++++++++++++++++++++
+ drivers/board/spihid_protocol.h           | 168 ++++++
+ include/board/input.h                     |   2 +
+ kernel/patches/0001-build.patch           |   9 +-
+ tools/boards.py                           |  45 +-
+ tools/bootargs.py                         |   2 +-
+ tools/logcheck.py                         |   1 +
+ workbench/README.md                       |   1 +
+ workbench/board_test.c                    |   8 +-
+ workbench/boards_test.py                  |  36 ++
+ workbench/drivers_kconfig_test.c          |   2 +-
+ workbench/drivers_list_test.c             |   3 +-
+ workbench/porting_test.sh                 |   3 +-
+ workbench/run.sh                          |   2 +-
+ workbench/touch_spihid_test.c             | 162 ++++++
+ 28 files changed, 1169 insertions(+), 33 deletions(-)
+ create mode 100644 drivers/board/spihid.c
+ create mode 100644 drivers/board/spihid_protocol.h
+ create mode 100644 workbench/touch_spihid_test.c
+
+diff --git a/CHANGELOG.md b/CHANGELOG.md
+index 05f37124..3543e4ae 100644
+--- a/CHANGELOG.md
++++ b/CHANGELOG.md
+@@ -24,6 +24,18 @@ tags yet, so the current work is one section.
+   `imu { }` where the chip is and how it is turned gets `sensors=1` (its identity read, nothing written) and
+   `sensors=2` (the accelerometer on at 104 Hz, the orientation followed and said, `hw.sensors.orientation` and
+   `hw.sensors.accel`); powered down at the run's end. Not run on a phone yet. ([drivers.md](Documentation/drivers.md))
++- **A touch screen driver for Microsoft's HID-over-SPI digitizer (the Surface Duo's).** A board lists
++  `touch-spi-hid` and says in `touch { }` which serial engine, clocks and pins; `analog-enable` is the wake pin, no
++  supply is named or switched, `votes` may be three on a SoC without the wrapper's core clocks (SM8150), and the
++  interrupt pin is read as a level, an input read only while it is high. One finger a panel, finger 0
++  the left panel's and 1 the right's, into `/dev/hakios-touch`. `touchscreen=-1` looks at the clocks and the pins
++  and configures nothing; `touchscreen=1` starts it; `spihid_trace=1` says the first touches. A picture that does
++  not fill the panel: `coordinates-min` and `coordinates` say which part of the controller's range it covers. At the run's end the
++  chip is held in reset, the wake pin in its sleep state and the bus's pins as found. The handshake is the one a
++  kernel extension of epsilonOS was seen to do on that phone. Seen on a Surface Duo (2026-12-19): both descriptors
++  read, touches from both panels, no reset of the controller's own; its protocol passes a host test
++  (`workbench/touch_spihid_test.c`).
++  ([drivers.md](Documentation/drivers.md))
+ - **A touch screen driver for the FocalTech controllers on I2C.** The FT5x06 register family (FT5x06, FT5x16,
+   FT5x46, FT6x06, FT6x36 and their relatives) is on a very large number of Snapdragon phones; a board lists
+   `touch-ft5x06` and says in `touch-i2c { }` which two pins its bus is on, its address, interrupt and reset, how many
+diff --git a/Documentation/boot-args.md b/Documentation/boot-args.md
+index 0cb615aa..969261ba 100644
+--- a/Documentation/boot-args.md
++++ b/Documentation/boot-args.md
+@@ -2,7 +2,7 @@
+ 
+ <!-- GENERATED by tools/bootargs.py from kernel/overlay and kernel/patches: do not edit. `make docs` rewrites it. -->
+ 
+-Every boot argument the kernel reads: 324 of them, by the file that reads them. The text is the comment
++Every boot argument the kernel reads: 327 of them, by the file that reads them. The text is the comment
+ beside the code, so the file named in each heading has the full explanation.
+ 
+ - Pass them with `--boot-arg NAME=VALUE` to the boot tool, or in the loader's command line.
+@@ -121,6 +121,14 @@ beside the code, so the file named in each heading has the full explanation.
+ | `tl_console` | tl_console=1: into the kernel's console as well. |
+ | `touch_lat` | touch_lat=1: for measuring how long a touch takes to reach the panel, a line for every sample posted ("tl: p TYPE FINGER X Y at US", the time in microseconds of mach_absolute_time), to be matched with the window server's lines about reading it (userland/src/inject.c), drawing (eagl.c) and the displa… |
+ 
++### `bsd/dev/board/spihid.c`
++
++| Argument | What the source says |
++| --- | --- |
++| `spihid_trace` | spihid_trace=1: the first 40 touches' positions as the controller gives them, in the log. |
++| `touch_flip` | touch_flip=N: bit 0 mirrors the touches left to right, bit 1 top to bottom (as the other touch drivers). |
++| `touchscreen` | Only with touchscreen=1 on a board that lists "touch-spi-hid"; which serial engine, clocks and pins is the board file's touch { } (the numbers named in comments are the Surface Duo's). touchscreen=-1 only looks: the clocks' and pins' state as the firmware left them, in the log, and nothing configure… |
++
+ ### `bsd/dev/board/ssc.c`
+ 
+ | Argument | What the source says |
+diff --git a/Documentation/drivers.md b/Documentation/drivers.md
+index 66d1d6b1..77487678 100644
+--- a/Documentation/drivers.md
++++ b/Documentation/drivers.md
+@@ -60,6 +60,7 @@ global surfaces.
+ | `bsd/dev/board/goodix.c` | Goodix GT9916 or FocalTech FT3680 touch controller on an SPI serial engine. | `touch-goodix` / `touchscreen=1`; `touchscreen=-1` only looks | part; which engine, its clocks, the pins and the supply are data (`touch { }`) |
+ | `bsd/dev/board/fts.c` | FocalTech FT3658U touch controller on an SPI serial engine. | `touch-ft3658u` / `touchscreen=1`; `touchscreen=-1` only looks | part; which engine, its clocks, the pins and the supplies are data (`touch { }`) |
+ | `bsd/dev/board/ft5x06.c` | FocalTech touch controller of the FT5x06 register family (FT5x06, FT5x46, FT6x36 ...) on I2C, the bus driven by hand on two of the SoC's pins. Reads only: nothing is written into the chip, no firmware is uploaded (a chip without its own flash, an FT8719, is not this driver's). Not run on a phone. | `touch-ft5x06`, `touch-i2c { }` / `touchscreen=1`; `touchscreen=-1` only looks (the pins, the chip's identity); `ft5x06_steps=N` | part; its pins, address, supplies, fingers and coordinates are data (`touch-i2c { }`) |
++| `bsd/dev/board/spihid.c` | The Microsoft Surface Duo's digitizer: a HID-over-SPI controller (Microsoft's protocol v0.9) for both panels on an SPI serial engine, one finger a panel. Switches no supply, reads the interrupt pin as a level and reads an input only while it is high, and at the run's end holds the chip in reset with the bus's pins as found. Its handshake is the one a kernel extension of epsilonOS was seen to do on that phone; this driver has not been seen to work on a phone. | `touch-spi-hid` / `touchscreen=1`; `touchscreen=-1` only looks (the clocks, the pins but the interrupt's); `spihid_trace=1` | part; which engine, its clocks and the pins are data (`touch { }`, its `analog-enable` the wake pin) |
+ | `bsd/dev/board/buttons.c` | Power and volume keys on the PMIC, through the SPMI arbiter; the power key also wakes the system from sleep. | `buttons-pmic` / `buttons=1` | data (`spmi { }`, `buttons { }`); arbiter versions 5, 7 and 8 ([chipsets.md](chipsets.md)) |
+ | `bsd/dev/board/rtc.c` | The PMIC's real-time clock, read once at boot and never written: `hw.rtc_seconds`, which process 1 keeps the time of day by across boots without the host (`/private/var/db/rtc-offset`). | `rtc { }` / on unless `rtc=0` | data (`spmi { }`, `rtc { }`); the RTC_RW block of the PM8941's layout (PM8998, PM8150, PM8250) and the PMK8350's |
+ | `bsd/dev/board/virtio_input.c` | QEMU's tablet and keyboard as touch and buttons. | `virtio` / `virtio_input=1` | any (QEMU) |
+@@ -234,6 +235,7 @@ says what each test covers and what it leaves out.
+ | `board/goodix.c`, `board/fts.c` (their reports), `board/fts_protocol.h` | `touch_reports_test.c`, `touch_fts_reports_test.c` | (none: a controller's reports in, touches out) |
+ | `board/fts.c` (its thread: bring-up, polling, powering off) | `touch_fts_thread_test.c` | the controller behind its SPI transfer (its identity, a report, reads that fail, slowly or at once, or never end); the pins' and the clock controller's registers; RPMh and its command database |
+ | `board/ft5x06.c`, `board/ft5x06_report.h` | `touch_ft5x06_test.c` | the pins' registers with the controller on two of them as an I2C device (`i2c_device_model.h`): its identity, its mode, reports it puts out whole; it answers only powered and out of reset, and not at once; it can fall silent, hang until reset, or hold the bus; RPMh and its command database |
++| `board/spihid_protocol.h` | `touch_spihid_test.c` | (none: an input's header, the device descriptor as a Surface Duo gave it, an output's framing, a touch report of each panel, a position on a picture that does not fill the panel; `board/spihid.c` itself is only compiled for the kernel) |
+ | `board/geni_spi.h` (the touch drivers' SPI) | `geni_spi_test.c` | the serial engine in its FIFO mode, with a device that answers each byte, and that can say an error, stay busy or take no cancel |
+ 
+ The two SPI touch drivers, the camera's, the sound's and the microphones' are compiled into host programs too, but
+diff --git a/Documentation/features.md b/Documentation/features.md
+index d1eecdb9..ccfabb75 100644
+--- a/Documentation/features.md
++++ b/Documentation/features.md
+@@ -34,12 +34,17 @@ the two the same. What each key means is in `arch/arm64/boot/dts/_template/soc.d
+ | `imu-bmi160` | `pins { }` | `imu { }`: `sda`, `scl`, `interrupt`, `address`, `full-scale`, `mount` | `sensors=1 looks; sensors=2 follows the orientation` |
+ | `touch-ft5x06` | `pins { }` | `touch-i2c { }`: `sda`, `scl`, `interrupt`, `reset`, `address`, `contacts`, `coordinates` | `touchscreen=-1 looks; touchscreen=1` |
+ | `bluetooth-wcn6750` | `pins { }`; `clocks { }`; `rpmh { }` | `bt-wcn6750 { }`: `serial-engine`, `wrapper` | `bt=-1 looks; bt=1 identifies the controller; bt=2 is Bluetooth for Darwin` |
++| `touch-spi-hid` | `pins { }`; `clocks { }` | `touch { }`: `serial-engine`, `clocks`, `vote-register`, `votes`, `bus-pins`, `interrupt`, `reset`, `analog-enable` | `touchscreen=-1 looks; touchscreen=1` |
+ 
+ The brightness (`backlight { }`), the thermal floors (`thermal { }`), the PMIC's clock (`rtc { }`, which
+ needs `spmi { }` in the SoC file) and the partition that may be written (`storage { }`) are not
+ features: a board has them by giving the section. `display-scan` follows a video panel's readout as well.
+ `touch-ft5x06` needs `rpmh { }` in the SoC file as well when its `touch-i2c { }` names a regulator
+ (`io-supply`, `analog-supply` with `analog-millivolts`): a supply that is always on is not named.
++`touch-spi-hid` names no supply in `touch { }` (its driver switches none) and its `analog-enable` is the wake pin;
++on a SoC whose wrapper has no core clocks to vote for it gives three `votes`: the two bus clocks and the engine.
++Where the shown picture does not fill the panel its `coordinates-min` and `coordinates` are the part of the
++controller's range the picture covers.
+ 
+ "nothing" is what the checker asks for, not what the driver needs of the phone. `modem-sm7325` has
+ where an SM7325 keeps its shared memory, its command database and the modem's memory in its code
+diff --git a/Documentation/kconfig.md b/Documentation/kconfig.md
+index b8afc583..096d3e62 100644
+--- a/Documentation/kconfig.md
++++ b/Documentation/kconfig.md
+@@ -10,7 +10,7 @@ chosen, so a configuration never breaks the build; what is off is never started,
+ was made without:
+ 
+ ```
+-kconfig: made of bringup.config, without TOUCH_GOODIX TOUCH_FTS TOUCH_FT5X06 ADRENO_A6XX WIFI_WCN6750 ...
++kconfig: made of bringup.config, without TOUCH_GOODIX TOUCH_FTS TOUCH_FT5X06 TOUCH_SPI_HID ADRENO_A6XX WIFI_WCN6750 ...
+ ```
+ 
+ Whether a driver that is started then does anything is still the board's and the boot arguments' to say, as before:
+diff --git a/MAINTAINERS b/MAINTAINERS
+index 3fda58ff..7a923c2a 100644
+--- a/MAINTAINERS
++++ b/MAINTAINERS
+@@ -447,6 +447,8 @@ F:	drivers/board/fts.c
+ F:	drivers/board/fts_protocol.h
+ F:	drivers/board/ft5x06.c
+ F:	drivers/board/ft5x06_report.h
++F:	drivers/board/spihid.c
++F:	drivers/board/spihid_protocol.h
+ F:	drivers/board/synaptics_report.h
+ T:	workbench/touch_goodix_wiring_test.c
+ T:	workbench/touch_goodix_poll_test.c
+@@ -456,8 +458,9 @@ T:	workbench/touch_fts_read_test.c
+ T:	workbench/touch_fts_reports_test.c
+ T:	workbench/touch_fts_thread_test.c
+ T:	workbench/touch_ft5x06_test.c
++T:	workbench/touch_spihid_test.c
+ T:	workbench/synaptics_report_test.c
+-K:	touch-goodix, touch-ft3658u, touch-ft5x06; touchscreen=
++K:	touch-goodix, touch-ft3658u, touch-ft5x06, touch-spi-hid; touchscreen=
+ 
+ WI-FI AND THE NETWORK
+ F:	drivers/board/wifi.c
+diff --git a/arch/arm64/boot/dts/_template/board.dts b/arch/arm64/boot/dts/_template/board.dts
+index bb553c5c..dc5effd3 100644
+--- a/arch/arm64/boot/dts/_template/board.dts
++++ b/arch/arm64/boot/dts/_template/board.dts
+@@ -24,7 +24,7 @@
+ 	// gpu-a660        an Adreno of the A660 family (642, 642L, 643, 660 ...) behind a GMU (gpu=1); needs gpu { }
+ 	// and these, each a driver of one part wired the way one phone has it -- list one only if your phone
+ 	// has that part on the same pins and bus (drivers/board/board.h, Documentation/drivers.md):
+-	// touch-goodix, touch-ft3658u, touch-ft5x06, speaker-aw88261, haptic-aw86927, imu-lsm6dso, imu-bmi160, torch-pm8350c,
++	// touch-goodix, touch-ft3658u, touch-ft5x06, touch-spi-hid, speaker-aw88261, haptic-aw86927, imu-lsm6dso, imu-bmi160, torch-pm8350c,
+ 	// camera-sm7325, wifi-wcn6750, mic-wcd938x, modem-sm7325, bluetooth-wcn-uart, bluetooth-wcn6750
+ 	// Documentation/features.md has what each needs written down first; tools/boards.py status NAME says it for
+ 	// this board.
+@@ -95,18 +95,25 @@
+ 		//                              // gcc_qupv3_wrapN_sM_clk: each one's halt_reg
+ 		// vote-register = <0x52008>;   // the same file: the enable_reg of those clocks (one register for all of them)
+ 		// votes = <18 19 20 21 27>;    // ... and enable_mask of: gcc_qupv3_wrapN_core_2x_clk, ..._core_clk, the two
+-		//                              // bus clocks and the engine's, as bit numbers (BIT(18) is 18)
++		//                              // bus clocks and the engine's, as bit numbers (BIT(18) is 18); touch-spi-hid
++		//                              // on a SoC whose gcc-SOC.c has no core clocks (SM8150): the last three only
+ 		//                              // (tools/qupclocks.py gcc-SOC.c WRAPPER ENGINE prints these three lines)
+ 		// bus-pins = <52 53 54 55>;    // the bus's pinctrl node: data in (MISO), data out (MOSI), clock, chip select
+ 		// interrupt = <81>;            // the controller's node: its interrupt GPIO
+ 		// reset = <105>;               // ... and its reset GPIO
+ 		// io-supply = "ldoc2";         // its 1.8 V supply (vdd/iovdd-supply) by its RPMh name: L2C is "ldoc2"
++		//                              // (touch-goodix and touch-ft3658u; touch-spi-hid switches no supply: leave it out)
+ 		// analog-supply = "ldoc7";     // touch-ft3658u: its 3.3 V supply the same way
+-		// analog-enable = <107>;       // touch-goodix: the GPIO that switches its analog supply on (avdd-gpio)
++		// analog-enable = <107>;       // touch-goodix: the GPIO that switches its analog supply on (avdd-gpio);
++		//                              // touch-spi-hid: the wake pin, whose pull raises the controller's core supply
++		//                              // (the pin of the node's "active" and "sleep" pinctrl states)
+ 		// vendor-pins = <68 96>;       // touch-goodix: the two straps that say whose controller is fitted
+ 		// coordinates = <10800 24000>; // touch-goodix: the largest x and y it reports (goodix,panel-max-x and -y,
+ 		//                              // or focaltech,display-coords' last two, of the controller's node);
+-		//                              // touch-ft3658u the same, 1080 x 2400 when it is left out
++		//                              // touch-ft3658u the same, 1080 x 2400 when it is left out; touch-spi-hid
++		//                              // each panel's, 32767 x 32767 when it is left out
++		// coordinates-min = <6311 73>; // touch-spi-hid, a picture that does not fill the panel: the x and y it starts
++		//                              // at in the controller's range; coordinates is then where it ends
+ 	// };
+ 
+ 	// A touch controller on I2C, for the feature "touch-ft5x06": a FocalTech chip of the FT5x06 register family
+diff --git a/arch/arm64/configs/kconfig/bringup.config b/arch/arm64/configs/kconfig/bringup.config
+index 36ac02d1..0b888a52 100644
+--- a/arch/arm64/configs/kconfig/bringup.config
++++ b/arch/arm64/configs/kconfig/bringup.config
+@@ -4,6 +4,7 @@
+ # CONFIG_TOUCH_GOODIX is not set
+ # CONFIG_TOUCH_FTS is not set
+ # CONFIG_TOUCH_FT5X06 is not set
++# CONFIG_TOUCH_SPI_HID is not set
+ # CONFIG_ADRENO_A6XX is not set
+ # CONFIG_WIFI_WCN6750 is not set
+ # CONFIG_AUDIO_DSP is not set
+diff --git a/arch/arm64/configs/kconfig/qemu.config b/arch/arm64/configs/kconfig/qemu.config
+index 82867d8c..3dbf14ff 100644
+--- a/arch/arm64/configs/kconfig/qemu.config
++++ b/arch/arm64/configs/kconfig/qemu.config
+@@ -10,6 +10,7 @@
+ # CONFIG_TOUCH_GOODIX is not set
+ # CONFIG_TOUCH_FTS is not set
+ # CONFIG_TOUCH_FT5X06 is not set
++# CONFIG_TOUCH_SPI_HID is not set
+ # CONFIG_ADRENO_A6XX is not set
+ # CONFIG_WIFI_WCN6750 is not set
+ # CONFIG_AUDIO_DSP is not set
+diff --git a/arch/arm64/kernel/loader_return.c b/arch/arm64/kernel/loader_return.c
+index 3e45a224..1786c90e 100644
+--- a/arch/arm64/kernel/loader_return.c
++++ b/arch/arm64/kernel/loader_return.c
+@@ -60,6 +60,7 @@ extern void hakios_imu_quiesce(void);
+ extern void hakios_goodix_quiesce(void);
+ extern void hakios_fts_quiesce(void);
+ extern void hakios_ft5x06_quiesce(void);
++extern void hakios_spihid_quiesce(void);
+ extern void hakios_torch_quiesce(void);
+ extern void hakios_bt_wcn6750_quiesce(void);
+ extern void hakios_backlight_quiesce(void);
+@@ -627,6 +628,7 @@ loader_return(void)
+ 	hakios_goodix_quiesce();       /* the Goodix touch controller's polling stopped, the chip powered down, if it was powered up */
+ 	hakios_fts_quiesce();          /* the FocalTech touch controller's polling stopped and the chip powered off, likewise */
+ 	hakios_ft5x06_quiesce();       /* ... and the one on I2C, its bus's pins given back as they were found */
++	hakios_spihid_quiesce();       /* ... and the HID-over-SPI one held in reset, its bus's pins as found, no supply switched */
+ 	hakios_torch_quiesce();        /* the flashlight off, if it was lit */
+ 	hakios_backlight_quiesce();     /* the panel's light back where the loader expects it */
+ 	hakios_display_quiesce();       /* the panel back on the firmware's framebuffer, the frame on it copied there (flipping) */
+diff --git a/drivers/board/Kconfig b/drivers/board/Kconfig
+index 14befa03..cdd1daa3 100644
+--- a/drivers/board/Kconfig
++++ b/drivers/board/Kconfig
+@@ -201,6 +201,15 @@ config TOUCH_FT5X06
+ 	  A FocalTech controller of the FT5x06 register family (FT5x06, FT5x46, FT6x36 ...) on two of the SoC's pins as
+ 	  I2C, driven by hand (board/ft5x06.c, the board's "touch-ft5x06" and touch-i2c { }). No firmware is uploaded.
+ 
++config TOUCH_SPI_HID
++	bool "Microsoft HID-over-SPI touch digitizer (Surface Duo)"
++	default y
++	select QCOM_GENI
++	select QCOM_TLMM
++	help
++	  The Surface Duo's digitizer for both panels, Microsoft's HID-over-SPI on a serial engine (board/spihid.c, the
++	  board's "touch-spi-hid"). No supply is switched; the interrupt pin is read as a level.
++
+ config ADRENO_A6XX
+ 	bool "Adreno 6xx GPU (A660 family): started, and Metal's device for Darwin"
+ 	default y
+diff --git a/drivers/board/board.h b/drivers/board/board.h
+index 3a5d1c7b..7c6f5c91 100644
+--- a/drivers/board/board.h
++++ b/drivers/board/board.h
+@@ -67,6 +67,8 @@ enum {
+ 	                                         * FT6x36 ...) on I2C, wired as touch-i2c { } says (board/ft5x06.c) */
+ 	HAKIOS_HAS_BLUETOOTH_WCN6750 = 1u << 22, /* a WCN6750's Bluetooth on serial engine 7 of the first QUP, BT_EN on pin 85,
+ 	                                         * as redwood has it (board/bt_wcn6750.c, board/bt_host.c) */
++	HAKIOS_HAS_TOUCH_SPI_HID   = 1u << 23,  /* Microsoft's HID-over-SPI digitizer of the Surface Duo, wired as touch { }
++	                                         * says; no supply switched, the interrupt pin read as a level (board/spihid.c) */
+ 	HAKIOS_HAS_CPUFREQ_SCMI = 1u << 16,     /* CPU performance queries via SCMI */
+ };
+ 
+@@ -271,13 +273,18 @@ struct hakios_board {
+ 		uint32_t m_ahb_clock, s_ahb_clock, se_clock;    /* offsets in the clock controller: the wrapper's two bus clocks, the engine's own
+ 		                                 * (its rate generator's registers follow it) */
+ 		uint32_t vote_register;         /* the clock controller's register the application processor votes in, as an offset */
+-		uint8_t vote[5];                /* its bits for: core 2x, core, the two bus clocks, the engine */
++		uint8_t vote[5];                /* its bits for: core 2x, core, the two bus clocks, the engine; the first two
++		                                 * 0xff on a SoC whose wrapper has no core clocks to vote for (touch-spi-hid only) */
+ 		uint8_t data_in, data_out, clock, chip_select;  /* the bus's four pins of the SoC */
+ 		uint8_t interrupt, reset;       /* low: the chip has a report; low: in reset */
+-		int16_t analog_enable;          /* a pin that switches the chip's analog supply on, -1: none */
++		int16_t analog_enable;          /* a pin that switches the chip's analog supply on, -1: none (touch-spi-hid: the
++		                                 * wake pin, whose pull raises the controller's core supply) */
+ 		int16_t vendor_pin[2];          /* two straps that say which maker's controller is fitted, -1: none */
+-		const char *io_supply, *analog_supply;  /* regulators by their names in RPMh's command database; NULL: none */
++		const char *io_supply, *analog_supply;  /* regulators by their names in RPMh's command database; NULL: none
++		                                 * (touch-spi-hid names none: it switches no supply) */
+ 		uint32_t max_x, max_y;          /* the largest coordinates the controller reports; 0: not said */
++		uint32_t min_x, min_y;          /* touch-spi-hid: where the shown picture starts in the controller's range, and
++		                                 * max_x, max_y where it ends (a picture that does not fill the panel) */
+ 	} touch;
+ 
+ 	/*
+diff --git a/drivers/board/drivers.c b/drivers/board/drivers.c
+index 742dbe46..01281323 100644
+--- a/drivers/board/drivers.c
++++ b/drivers/board/drivers.c
+@@ -52,6 +52,12 @@ touch_controller_init(void)
+ 		} else {
+ 			hakios_say("touch: this board's FocalTech FT5x06-family touch screen has no driver in this kernel (CONFIG_TOUCH_FT5X06)\n");
+ 		}
++	} else if (hakios_board_has(HAKIOS_HAS_TOUCH_SPI_HID)) {
++		if (CONFIG_TOUCH_SPI_HID) {
++			hakios_spihid_init();
++		} else {
++			hakios_say("touch: this board's HID-over-SPI touch screen has no driver in this kernel (CONFIG_TOUCH_SPI_HID)\n");
++		}
+ 	} else if (hakios_board_has(HAKIOS_HAS_TOUCH_GOODIX)) {
+ 		if (CONFIG_TOUCH_GOODIX) {
+ 			hakios_goodix_init();
+diff --git a/drivers/board/spihid.c b/drivers/board/spihid.c
+new file mode 100644
+index 00000000..8f69ba5c
+--- /dev/null
++++ b/drivers/board/spihid.c
+@@ -0,0 +1,675 @@
++/*
++ * The Microsoft Surface Duo's touch digitizer (the "D5"): a HID-over-SPI controller (Microsoft's protocol v0.9)
++ * for both panels, on a serial engine as SPI.
++ * Written from doctor69/epsilonOS package/EpsilonTouchProbe.cpp (SPDX-License-Identifier: BSD-2-Clause-Patent),
++ * whose bring-up and handshake were seen to work on a Surface Duo, with the pin controller's tile and the wake
++ * pin's sequence as that run had them (the pins of an SM8150 are in tiles: board/tlmm.h); the wake pin's two
++ * states and their waits are those of Microsoft's surface-duo-touch.dtsi and spi-hid-power.h (facts only).
++ * The serial engine's FIFO transport is this project's board/geni_spi.h, as board/fts.c uses it.
++ * Seen on a Surface Duo in this kernel (2026-12-19): both descriptors read, touches from both panels reported,
++ * no reset of the controller's own after that.
++ *
++ * Only with touchscreen=1 on a board that lists "touch-spi-hid"; which serial engine, clocks and pins is the
++ * board file's touch { } (the numbers named in comments are the Surface Duo's). touchscreen=-1 only looks: the
++ * clocks' and pins' state as the firmware left them, in the log, and nothing configured or sent.
++ *
++ * What this driver never does:
++ * - switch a supply. The controller's supply is a regulator the phone's storage is on as well (PM8150 L9 on the
++ *   Surface Duo), left on by the firmware; touch { } names none for this driver and RPMh is not used.
++ * - drop a clock vote. Those it casts stay cast.
++ *
++ * The interrupt pin (touch { } interrupt, GPIO 3 on the Surface Duo) is made an input, pulled down, and read as a
++ * level: high while an input waits. It is not taken as an interrupt. An input is read only while it is high (see
++ * int_line); where it never rises after the reset, inputs are looked for by reading a header, as the kernel
++ * extension this is written from did.
++ *
++ * When bring-up fails, when the polling gives up, and at the run's end (and on a panic's way out) the controller
++ * is put away: its reset held low, the wake pin back in its sleep state (2 mA, pulled down), the bus's four pins
++ * and the interrupt pin configured as bring-up found them. Nothing else.
++ *
++ * One finger a panel, as the controller's HID reports have it: finger 0 is the left panel's, finger 1 the
++ * right's. The two panels show one picture (a mirror), so each panel's position is a position on that picture;
++ * where the picture does not fill a panel, touch { } coordinates-min and coordinates say which part of the
++ * controller's range it covers, and a finger beside it is at the picture's nearest edge.
++ */
++#include <kern/clock.h>
++#include <kern/thread.h>
++#include <kern/sched_prim.h>
++#include <libkern/libkern.h>
++#include <mach/mach_types.h>
++#include <pexpert/pexpert.h>
++#include <sys/board/input.h>
++#include <sys/systm.h>
++
++static vm_offset_t tlmm, gcc, se;
++
++/*
++ * The thread and the run's end (hakios_spihid_quiesce()), as board/fts.c has them: the thread holds `busy' around
++ * each transaction with the controller and starts none once `leaving' is set; `in_transfer' is set while the chip
++ * is selected, so that the run's end knows a transfer was cut off in its middle.
++ */
++static bool leaving, busy, in_transfer;
++
++#define HAKIOS_MMIO_SYNC
++#include "kernel.h"
++#include "board.h"
++#include "mmio.h"
++#include "time.h"
++
++/* On the way out every wait spins: interrupts are off and the other cores stopped (as in board/fts.c). */
++static void
++spihid_wait_us(uint32_t us)
++{
++	if (__atomic_load_n(&leaving, __ATOMIC_SEQ_CST)) {
++		spin_us(us);
++	} else {
++		sleep_us(us);
++	}
++}
++#define sleep_us spihid_wait_us         /* (for the serial engine's waits, included below) */
++
++/* What the driver says goes to the loader's log as it is said, and to the kernel's (as board/fts.c). */
++#include "log.h"
++#define printf hakios_say
++
++/* The thread's own waits of whole milliseconds give the processor up (as board/fts.c): never on the way out. */
++static char sleep_event;
++static void
++spihid_sleep_ms(uint32_t ms)
++{
++	assert_wait_timeout((event_t)&sleep_event, THREAD_UNINT, ms, NSEC_PER_MSEC);
++	thread_block(THREAD_CONTINUE_NULL);
++}
++
++/* ---- pins (TLMM) ------------------------------------------------------------------------------- */
++
++#define TLMM_PHYS               (hakios_board()->pins.tlmm)     /* the SoC file's pins { } */
++#define HAKIOS_TLMM             tlmm
++#include "tlmm.h"                    /* a pin's two registers, and the four things done with them */
++
++/* Which pins, which serial engine and which of its clocks: the board file's touch { } (board/board.h). */
++#define WIRED                   (&hakios_board()->touch)
++#define PIN_DATA0               ((unsigned)WIRED->data_in)      /* GPIO 98 to 101 */
++#define PIN_DATA1               ((unsigned)WIRED->data_out)
++#define PIN_CLK                 ((unsigned)WIRED->clock)
++#define PIN_CS                  ((unsigned)WIRED->chip_select)
++#define PIN_INT                 ((unsigned)WIRED->interrupt)    /* GPIO 3; high = an input waits */
++#define PIN_RESET               ((unsigned)WIRED->reset)        /* GPIO 0; low = in reset */
++#define PIN_WAKE                ((unsigned)WIRED->analog_enable) /* GPIO 1: its pull raises the controller's core supply */
++#define PIN_FUNCTION_SPI        1       /* the serial engine's function on its pins ("qup7") */
++/* the wake pin's two states, in the nine low bits of its configuration (pull, function, drive); the others are kept */
++#define WAKE_STATE_MASK         0x1ffu
++#define WAKE_SLEEP              PULL_DOWN                       /* a GPIO, 2 mA, pulled down (ts_d5_sleep) */
++#define WAKE_ACTIVE             (CFG_DRIVE_MA(8) | PULL_UP)     /* a GPIO, 8 mA, pulled up (ts_d5_active) */
++
++/* ---- clocks (GCC) -------------------------------------------------------------------------------- */
++
++#define GCC_PHYS                (hakios_board()->clocks.gcc)    /* the SoC file's clocks { } */
++#define GCC_SIZE                0x100000UL     /* (as far as tools/boards.py lets touch { } reach) */
++#define GCC_VOTE                (gcc + WIRED->vote_register)    /* the application processor's votes */
++#define GCC_QUP_M_AHB_CBCR      (gcc + WIRED->m_ahb_clock)      /* bit 31: the clock is off */
++#define GCC_QUP_S_AHB_CBCR      (gcc + WIRED->s_ahb_clock)
++#define GCC_SE_CBCR             (gcc + WIRED->se_clock)
++/* the engine's rate generator follows its clock, at the same distances for every engine (as board/fts.c) */
++#define GCC_SE_CFG              (gcc + WIRED->se_clock + 0x08)
++#define GCC_SE_DFSR             (gcc + WIRED->se_clock + 0x18)  /* bit 0: the engine chooses among preset rates itself */
++#define GCC_SE_PERF_CFG(l)      (gcc + WIRED->se_clock + 0x20 + 4 * (l))
++#define GCC_SE_PERF_M(l)        (gcc + WIRED->se_clock + 0x60 + 4 * (l))
++#define GCC_SE_PERF_N(l)        (gcc + WIRED->se_clock + 0xa0 + 4 * (l))
++#define CLOCK_OFF               (1u << 31)
++#define XO_HZ                   19200000
++#define SPI_HZ                  8000000         /* the rate the handshake was seen to work at (the tree allows 25 MHz) */
++
++#include "qcom_cc.h"
++
++static uint32_t se_source_hz, se_clock_select;
++static struct hakios_cc gcc_cc = { .name = "gcc" };
++
++#define GENI_SPI_NAME           "spihid"
++#include "geni_spi.h"               /* the engine's registers, SPI set up, a transfer, a recovery;
++                                         * the engine's clock's rate */
++
++/* the board's votes as bits: five, or on a SoC whose wrapper has no core clocks to vote for (SM8150) the last three */
++static uint32_t
++vote_bits(void)
++{
++	uint32_t bits = 0;
++
++	for (unsigned i = 0; i < 5; i++) {
++		if (WIRED->vote[i] < 32) {
++			bits |= 1u << WIRED->vote[i];
++		}
++	}
++	return bits;
++}
++
++static bool
++clocks_on(void)
++{
++	const uint32_t votes = vote_bits();
++	uint32_t best = 0;
++
++	if (!(rd(GCC_SE_DFSR) & 1)) {
++		/* (the Surface Duo's firmware leaves it choosing; a rate generator to set by hand has not been needed) */
++		printf("spihid: the serial engine's clock does not choose among preset rates (%#x): not set up by this driver\n",
++		    rd(GCC_SE_DFSR));
++		return false;
++	}
++	/* the preset and the engine's own divider that come closest to the rate from below (32 MHz / 4 on the Surface Duo) */
++	for (uint32_t level = 0; level < 8; level++) {
++		uint32_t hz = rcg_rate(rd(GCC_SE_PERF_CFG(level)), rd(GCC_SE_PERF_M(level)), rd(GCC_SE_PERF_N(level)));
++		uint32_t divider = (hz + SPI_HZ - 1) / SPI_HZ;
++
++		if (hz != 0 && divider <= 0xfff && hz / divider > best) {
++			best = hz / divider;
++			se_source_hz = hz;
++			se_clock_select = level;
++		}
++	}
++	if (best == 0) {
++		printf("spihid: no usable preset clock rate\n");
++		return false;
++	}
++	/* (cast and left cast: no journal, nothing is undone) */
++	gcc_cc.base = gcc;
++	(void)hakios_cc_votes_on(NULL, &gcc_cc, WIRED->vote_register, votes, "qup");
++	if ((rd(GCC_VOTE) & votes) != votes) {
++		printf("spihid: GCC clock votes not accepted (%#x)\n", rd(GCC_VOTE));
++		return false;
++	}
++	for (int i = 0; i < 1000; i++) {
++		if (hakios_cc_cbcr_ready(rd(GCC_QUP_M_AHB_CBCR)) && hakios_cc_cbcr_ready(rd(GCC_QUP_S_AHB_CBCR)) &&
++		    !(rd(GCC_SE_CBCR) & CLOCK_OFF)) {
++			return true;
++		}
++		sleep_us(10);
++	}
++	printf("spihid: clocks stay off: %#x %#x %#x\n", rd(GCC_QUP_M_AHB_CBCR), rd(GCC_QUP_S_AHB_CBCR), rd(GCC_SE_CBCR));
++	return false;
++}
++
++/* ---- the protocol over the serial engine (GENI) -------------------------------------------------- */
++
++#define SE_PHYS                 ((vm_offset_t)WIRED->serial_engine)
++#define SE_SIZE                 0x4000UL
++
++#include "spihid_protocol.h"
++
++static uint8_t spihid_tx[SPIHID_READ_PREFIX + SPIHID_MAX_BODY], spihid_rx[SPIHID_READ_PREFIX + SPIHID_MAX_BODY];
++static uint32_t input_register = SPIHID_DEFAULT_INPUT_REGISTER;
++static uint32_t flip, trace;
++/* the part of the controller's range the picture covers: the board's (coordinates-min, coordinates), or all of it */
++static uint32_t first_x, first_y, panel_x = SPIHID_COORDINATE_MAX, panel_y = SPIHID_COORDINATE_MAX;
++static struct { bool down; uint32_t x, y; } contact[SPIHID_PANELS];
++static struct { uint32_t polls, reports, touches, transfers_failed, resets; } seen;
++
++/* `length' bytes of spihid_tx out and as many into spihid_rx, the chip selected throughout */
++static bool
++spihid_transfer(uint32_t length)
++{
++	bool transferred;
++
++	if (__atomic_load_n(&leaving, __ATOMIC_SEQ_CST)) {
++		return false;                   /* (the run's end has the bus) */
++	}
++	__atomic_store_n(&in_transfer, true, __ATOMIC_SEQ_CST);
++	transferred = geni_transfer(spihid_tx, spihid_rx, length);
++	__atomic_store_n(&in_transfer, false, __ATOMIC_SEQ_CST);
++	if (!transferred) {
++		seen.transfers_failed++;
++	}
++	return transferred;
++}
++
++#define SPIHID_AFTER_WRITE_MS   5       /* no read for so long after a write */
++/* the device descriptor's request: a body of zeros (Microsoft's spi-hid; answered on the Duo) */
++static const uint8_t descriptor_request[4] = { 0 };
++
++/*
++ * The controller's interrupt line, high while an input waits (the tree: interrupts = <3 IRQ_TYPE_LEVEL_HIGH>, pulled
++ * down). It is read as a level, not taken as an interrupt. Reads are begun only while it is high: the controller answers
++ * a read begun when it has nothing ready with a reset of itself (2026-12-19, on the Duo: after its descriptors it reset
++ * within a quarter of a second under reads every 1 to 8 ms, and sent no touches after). False: the line never rose
++ * after the reset, and inputs are looked for by reading, as before.
++ */
++static bool int_line;
++static uint32_t int_found_cfg;
++
++#define SPIHID_NOTHING          (-1)    /* no report waits */
++#define SPIHID_FAILED           (-2)    /* the bus did not carry the transfer */
++
++/*
++ * One input, if one waits: its header read from the input register, then its body from the same register, each
++ * behind a read request of its own. The input's type, its body at *body and *length bytes long; or one of the two
++ * above.
++ */
++static int
++spihid_input(const uint8_t **body, uint32_t *length)
++{
++	unsigned type;
++
++	if (int_line && !gpio_get(PIN_INT)) {
++		return SPIHID_NOTHING;
++	}
++
++	memset(spihid_tx, 0, SPIHID_READ_PREFIX + SPIHID_HEADER_BYTES);
++	spihid_read_request(input_register, spihid_tx);
++	if (!spihid_transfer(SPIHID_READ_PREFIX + SPIHID_HEADER_BYTES)) {
++		return SPIHID_FAILED;
++	}
++	if (!spihid_header(spihid_rx + SPIHID_READ_PREFIX, &type, length)) {
++		return SPIHID_NOTHING;
++	}
++	memset(spihid_tx, 0, SPIHID_READ_PREFIX + *length);
++	spihid_read_request(input_register, spihid_tx);
++	if (!spihid_transfer(SPIHID_READ_PREFIX + *length)) {
++		return SPIHID_FAILED;
++	}
++	*body = spihid_rx + SPIHID_READ_PREFIX;
++	return (int)type;
++}
++
++static bool
++spihid_send(uint32_t reg, const uint8_t *body, uint32_t length)
++{
++	uint32_t bytes = spihid_output(reg, body, length, spihid_tx, sizeof(spihid_tx));
++
++	if (bytes == 0 || !spihid_transfer(bytes)) {
++		return false;
++	}
++	/*
++	 * The controller is left alone while it works on what was written: a read begun in that time ended the
++	 * command, with a reset response some 110 ms later in place of an answer (2026-12-19, on the Duo: answered
++	 * every time when first read 5 or 8 ms later, seldom when read at once). With the interrupt line read the wait
++	 * is not needed; it stays for a board where that line does not rise.
++	 */
++	spihid_sleep_ms(SPIHID_AFTER_WRITE_MS);
++	return true;
++}
++
++/* Inputs read until one of the type wanted has come, for so many milliseconds; false: none came. */
++static bool
++spihid_await(unsigned want, uint32_t ms, const uint8_t **body, uint32_t *length)
++{
++	uint64_t until = now_us() + (uint64_t)ms * 1000;
++	unsigned others = 0;
++
++	while (now_us() < until) {
++		int type = spihid_input(body, length);
++
++		if (type == (int)want) {
++			return true;
++		}
++		if (type == SPIHID_FAILED) {
++			return false;
++		}
++		if (type >= 0 && others++ < 4) {
++			printf("spihid: an input of type %d (%u bytes) while waiting for type %u\n", type, *length, want);
++		}
++		spihid_sleep_ms(1);
++	}
++	return false;
++}
++
++/* A panel's finger as a touch: down, moved, or lifted where it was last. */
++static void
++spihid_report(const struct spihid_touch *touch)
++{
++	unsigned id = touch->panel;
++	uint32_t x, y;
++
++	if (!touch->down) {
++		if (contact[id].down) {
++			hakios_touch_post(HAKIOS_TOUCH_UP, id, contact[id].x, contact[id].y);
++			contact[id].down = false;
++		}
++		return;
++	}
++	x = spihid_scale(touch->x, first_x, panel_x);
++	y = spihid_scale(touch->y, first_y, panel_y);
++	if (flip & 1) { x = 65535 - x; }
++	if (flip & 2) { y = 65535 - y; }
++	if (trace && seen.touches < 40) {
++		printf("spihid: panel %u finger at %u,%u\n", id, touch->x, touch->y);
++	}
++	if (!contact[id].down) {
++		hakios_touch_post(HAKIOS_TOUCH_DOWN, id, x, y);
++	} else if (contact[id].x != x || contact[id].y != y) {
++		hakios_touch_post(HAKIOS_TOUCH_MOVE, id, x, y);
++	}
++	contact[id].down = true;
++	contact[id].x = x;
++	contact[id].y = y;
++	seen.touches++;
++}
++
++static void
++spihid_release(void)
++{
++	for (unsigned id = 0; id < SPIHID_PANELS; id++) {
++		const struct spihid_touch lifted = { .panel = id };
++
++		spihid_report(&lifted);
++	}
++}
++
++/* ---- bring-up, and putting the controller away -------------------------------------------------- */
++
++/* The bus's four pins as bring-up found them, before it changed any: what putting away configures them back to. */
++#define BUS_PINS                4
++static unsigned pin_number[BUS_PINS];
++static uint32_t pin_found_cfg[BUS_PINS];
++static bool pins_found;
++
++static void
++pins_record(void)
++{
++	const unsigned pins[BUS_PINS] = { PIN_DATA0, PIN_DATA1, PIN_CLK, PIN_CS };
++
++	for (unsigned i = 0; i < BUS_PINS; i++) {
++		pin_number[i] = pins[i];
++		pin_found_cfg[i] = rd(GPIO_CFG(pins[i]));
++	}
++	__atomic_store_n(&pins_found, true, __ATOMIC_SEQ_CST);
++}
++
++/* The controller put away (this file's head): bounded, and without sleeping, for the way out. */
++static void
++spihid_put_away(void)
++{
++	if (!__atomic_load_n(&pins_found, __ATOMIC_SEQ_CST)) {
++		return;                         /* (no pin was touched, or it has been done already) */
++	}
++	gpio_set(PIN_RESET, false);             /* (the output bring-up made it) */
++	wr(GPIO_CFG(PIN_WAKE), (rd(GPIO_CFG(PIN_WAKE)) & ~WAKE_STATE_MASK) | WAKE_SLEEP);
++	int_line = false;
++	wr(GPIO_CFG(PIN_INT), int_found_cfg);
++	for (unsigned i = 0; i < BUS_PINS; i++) {
++		wr(GPIO_CFG(pin_number[i]), pin_found_cfg[i]);
++	}
++	__atomic_store_n(&pins_found, false, __ATOMIC_SEQ_CST);
++	printf("spihid: put away: in reset, the wake pin in its sleep state, the bus's pins as found\n");
++}
++
++/*
++ * The order the handshake was seen to work in on the Surface Duo: the engine's clocks, the bus's pins, the reset
++ * held low; the wake pin to its sleep state, 5 ms, to its active state, 2 ms (spi-hid-power.h: "let VDD_CORE
++ * stabilize"); the reset let go, 5 ms; the reset response; the device descriptor asked for and read.
++ */
++static bool
++spihid_bring_up(void)
++{
++	struct spihid_descriptor descriptor;
++	const uint8_t *body = NULL;
++	const char *problem;
++	uint32_t length = 0, divider;
++
++	printf("spihid: serial engine at %#x; reset gpio%u, wake gpio%u; no supply switched\n",
++	    WIRED->serial_engine, PIN_RESET, PIN_WAKE);
++	if (!clocks_on()) {
++		return false;
++	}
++	pins_record();
++	gpio_configure(PIN_DATA0, PIN_FUNCTION_SPI, PULL_NONE, 6, false);
++	gpio_configure(PIN_DATA1, PIN_FUNCTION_SPI, PULL_NONE, 6, false);
++	gpio_configure(PIN_CLK, PIN_FUNCTION_SPI, PULL_NONE, 6, false);
++	gpio_configure(PIN_CS, PIN_FUNCTION_SPI, PULL_NONE, 6, false);
++	gpio_output(PIN_RESET, false, PULL_NONE, 6);
++	int_found_cfg = rd(GPIO_CFG(PIN_INT));
++	gpio_configure(PIN_INT, 0, PULL_DOWN, 2, false);
++	printf("spihid: GENI firmware %#x, interface %#x, parameters %#x\n", rd(GENI_FW_REVISION_RO), rd(GENI_IF_DISABLE_RO),
++	    rd(SE_HW_PARAM_0));
++	problem = geni_spi_init(SPI_HZ);
++	if (problem != NULL) {
++		printf("spihid: %s\n", problem);
++		return false;
++	}
++	divider = (rd(GENI_SER_M_CLK_CFG) >> 4) & 0xfff;
++	printf("spihid: source %u Hz, select %u, divider %u, SPI %u Hz, mode 0\n", se_source_hz, se_clock_select, divider,
++	    divider ? se_source_hz / divider : 0);
++
++	wr(GPIO_CFG(PIN_WAKE), (rd(GPIO_CFG(PIN_WAKE)) & ~WAKE_STATE_MASK) | WAKE_SLEEP);
++	spihid_sleep_ms(5);
++	wr(GPIO_CFG(PIN_WAKE), (rd(GPIO_CFG(PIN_WAKE)) & ~WAKE_STATE_MASK) | WAKE_ACTIVE);
++	spihid_sleep_ms(2);
++	gpio_set(PIN_RESET, true);
++	spihid_sleep_ms(5);
++	for (uint64_t until = now_us() + 1000 * 1000; now_us() < until && !gpio_get(PIN_INT);) {
++		spihid_sleep_ms(1);
++	}
++	int_line = gpio_get(PIN_INT);
++	printf("spihid: interrupt gpio%u (cfg %#x as found, %#x now) %s\n", PIN_INT, int_found_cfg, rd(GPIO_CFG(PIN_INT)),
++	    int_line ? "rose after the reset: inputs are read when it is high" : "did not rise: inputs are looked for by reading");
++
++	if (spihid_await(SPIHID_RESET_RESPONSE, 1000, &body, &length)) {
++		printf("spihid: reset response, %u bytes: %02x %02x %02x %02x\n", length, body[0], body[1], body[2], body[3]);
++	} else {
++		/* (as the kernel extension this is written from: the descriptor is asked for all the same) */
++		printf("spihid: no reset response within a second; asking for the device descriptor anyway\n");
++	}
++	/*
++	 * As the kernel extension that worked on this phone: the device descriptor asked for once, then the report
++	 * descriptor. Measured on the Duo (2026-12-19), with inputs looked for by reading and the interrupt line not
++	 * read: the controller sent a reset response 100 to 230 ms after a command it had answered, sometimes instead
++	 * of an answer, and no touches after it; with reads begun only while the line is high, none. No answer does
++	 * not end bring-up: neither descriptor's content is needed (the input register it names is 0, the reports'
++	 * layout is in board/spihid_protocol.h), and after its device descriptor the controller reports touches.
++	 */
++	bool described = false;
++	{
++		static const uint8_t report_request[4] = { 0x00, 0x03, 0x00, 0x00 };  /* a command, content length 3 */
++		int type = SPIHID_FAILED;
++
++		if (spihid_send(SPIHID_DESCRIPTOR_REGISTER, descriptor_request, sizeof(descriptor_request)) &&
++		    spihid_await(SPIHID_DEVICE_DESCRIPTOR, 300, &body, &length)) {
++			described = spihid_descriptor(body, length, &descriptor);
++		}
++		if (described && descriptor.report_descriptor_register != 0 &&
++		    spihid_send(descriptor.report_descriptor_register, report_request, sizeof(report_request))) {
++			const uint8_t *report;
++			uint32_t report_length;
++
++			type = spihid_await(SPIHID_REPORT_DESCRIPTOR, 300, &report, &report_length) ? (int)SPIHID_REPORT_DESCRIPTOR : SPIHID_NOTHING;
++		}
++		printf("spihid: device descriptor %s, report descriptor %s\n", described ? "read" : "not read",
++		    type == (int)SPIHID_REPORT_DESCRIPTOR ? "read" : "not read");
++	}
++	if (!described) {
++		return true;                    /* (touches are looked for all the same) */
++	}
++	printf("spihid: device %04x:%04x version %#x, protocol %#x; report descriptor %u bytes at %#x, input at %#x (%u bytes at "
++	    "most), output at %#x\n", descriptor.vendor, descriptor.product, descriptor.device_version, descriptor.version,
++	    descriptor.report_descriptor_length, descriptor.report_descriptor_register, descriptor.input_register,
++	    descriptor.max_input, descriptor.output_register);
++	if (descriptor.input_register != 0) {
++		input_register = descriptor.input_register;
++	}
++	/*
++	 * The report descriptor is not asked for: the two touch reports' layout is in board/spihid_protocol.h, and on the
++	 * Duo its request, right after the device descriptor, brought a reset response instead (2026-12-19).
++	 */
++	return true;
++}
++
++static bool looking_only;              /* touchscreen=-1 */
++
++/* The level that only looks: what the firmware left -- the votes, the engine's clocks, the pins but the interrupt's --
++ * read from the clock controller and the pin controller; the serial engine, behind its clocks, is not read */
++static void
++spihid_look(void)
++{
++	printf("spihid: as found (touchscreen=-1: looking only): votes %#x, clocks %#x %#x %#x, rate cfg %#x dfs %#x; pins"
++	    " cs/clk/data0/data1 cfg %#x %#x %#x %#x, reset %#x/%u, wake %#x/%u\n", rd(GCC_VOTE), rd(GCC_QUP_M_AHB_CBCR),
++	    rd(GCC_QUP_S_AHB_CBCR), rd(GCC_SE_CBCR), rd(GCC_SE_CFG), rd(GCC_SE_DFSR), rd(GPIO_CFG(PIN_CS)), rd(GPIO_CFG(PIN_CLK)),
++	    rd(GPIO_CFG(PIN_DATA0)), rd(GPIO_CFG(PIN_DATA1)), rd(GPIO_CFG(PIN_RESET)), rd(GPIO_IO(PIN_RESET)),
++	    rd(GPIO_CFG(PIN_WAKE)), rd(GPIO_IO(PIN_WAKE)));
++	printf("spihid: touchscreen=-1: nothing configured or sent\n");
++}
++
++/* The controller is the thread's from here until it calls spihid_done(); false once the run's end has it. */
++static bool
++spihid_begin(void)
++{
++	__atomic_store_n(&busy, true, __ATOMIC_SEQ_CST);
++	if (__atomic_load_n(&leaving, __ATOMIC_SEQ_CST)) {
++		__atomic_store_n(&busy, false, __ATOMIC_SEQ_CST);
++		return false;
++	}
++	return true;
++}
++
++static void
++spihid_done(void)
++{
++	__atomic_store_n(&busy, false, __ATOMIC_SEQ_CST);
++}
++
++#define SPIHID_POLL_MS          8               /* a look every 8 ms, as board/fts.c */
++#define SPIHID_REPORTS_A_POLL   16              /* a finger on each panel sends more than one report in that time */
++#define SPIHID_FAILURES_END     125             /* a second of looks that the bus did not carry */
++
++/* One look at the controller: the reports that wait, read; false: it is given up. */
++static bool
++spihid_poll(unsigned tick)
++{
++	static unsigned failures;
++
++	seen.polls++;
++	for (unsigned i = 0; i < SPIHID_REPORTS_A_POLL; i++) {
++		struct spihid_touch touch;
++		const uint8_t *body = NULL;
++		uint32_t length = 0;
++		int type = spihid_input(&body, &length);
++
++		if (type == SPIHID_FAILED) {
++			if (++failures >= SPIHID_FAILURES_END) {
++				printf("spihid: %u consecutive looks failed (%u SPI transfers)\n", failures, seen.transfers_failed);
++				return false;
++			}
++			break;
++		}
++		failures = 0;
++		if (type == SPIHID_NOTHING) {
++			break;
++		}
++		seen.reports++;
++		if (type == SPIHID_DATA && spihid_touch(body, length, &touch)) {
++			spihid_report(&touch);
++		} else if (type == SPIHID_RESET_RESPONSE) {
++			if (seen.resets++ < 8) {
++				printf("spihid: the controller says it was reset: fingers lifted\n");
++			}
++			spihid_release();
++			/*
++			 * It reports touches again once its device descriptor is asked for (the answer is skipped above).
++			 * Not where inputs are looked for by reading: there each request brought the next reset.
++			 */
++			if (int_line) {
++				spihid_send(SPIHID_DESCRIPTOR_REGISTER, descriptor_request, sizeof(descriptor_request));
++			}
++			break;
++		}
++	}
++	if (tick % (60 * 125) == 0) {
++		printf("spihid: looks %u, reports %u, touches %u, resets %u, failed SPI transfers %u\n", seen.polls, seen.reports,
++		    seen.touches, seen.resets, seen.transfers_failed);
++	}
++	return true;
++}
++
++static void
++spihid_thread(__unused void *parameter, __unused wait_result_t result)
++{
++	tlmm = ml_io_map(TLMM_PHYS, TLMM_SIZE);
++	gcc = ml_io_map(GCC_PHYS, GCC_SIZE);
++	if (looking_only) {
++		if (tlmm && gcc) { spihid_look(); }
++		thread_terminate(current_thread());
++		return;
++	}
++	se = ml_io_map(SE_PHYS, SE_SIZE);
++	if (!spihid_begin()) {
++		thread_terminate(current_thread());
++		return;
++	}
++	if (!tlmm || !gcc || !se || !spihid_bring_up()) {
++		printf("spihid: touch screen unavailable\n");
++		spihid_put_away();
++		spihid_done();
++		thread_terminate(current_thread());
++		return;
++	}
++	spihid_done();
++	printf("spihid: touch screen ready, one finger a panel, the picture at %u to %u by %u to %u of each; looked at every %u ms\n",
++	    first_x, panel_x, first_y, panel_y, SPIHID_POLL_MS);
++	for (unsigned tick = 1; spihid_begin(); tick++) {
++		if (!spihid_poll(tick)) {
++			spihid_release();
++			printf("spihid: stopped after repeated bus errors\n");
++			spihid_put_away();
++			spihid_done();
++			break;
++		}
++		spihid_done();
++		spihid_sleep_ms(SPIHID_POLL_MS);
++	}
++	/* (or the run's end has the controller: hakios_spihid_quiesce() puts it away) */
++	thread_terminate(current_thread());
++}
++
++void
++hakios_spihid_init(void)
++{
++	int32_t enabled = 0;
++	thread_t thread;
++	/* boot-arg touchscreen=1: the controller started, its touches posted to /dev/hakios-touch; -1: only looked at */
++	if (!PE_parse_boot_argn("touchscreen", &enabled, sizeof(enabled)) || !enabled) { return; }
++	looking_only = enabled == -1;
++	/* (called only on a board that lists "touch-spi-hid": bsd/dev/board/drivers.c) */
++	if (hakios_board()->pins.tlmm == 0 || hakios_board()->clocks.gcc == 0) {
++		printf("spihid: disabled: the SoC file does not say where the pins and the clock controller are (pins { }, clocks { })\n");
++		return;
++	}
++	if (WIRED->serial_engine == 0 || WIRED->analog_enable < 0) {
++		printf("spihid: disabled: the board file does not say how the controller is wired (touch { }, with analog-enable)\n");
++		return;
++	}
++	if (WIRED->max_x != 0 && WIRED->max_y != 0) {
++		panel_x = WIRED->max_x;
++		panel_y = WIRED->max_y;
++		first_x = WIRED->min_x;
++		first_y = WIRED->min_y;
++	}
++	/*
++	 * touch_flip=N: bit 0 mirrors the touches left to right, bit 1 top to bottom (as the other touch drivers).
++	 * spihid_trace=1: the first 40 touches' positions as the controller gives them, in the log.
++	 */
++	PE_parse_boot_argn("touch_flip", &flip, sizeof(flip));
++	PE_parse_boot_argn("spihid_trace", &trace, sizeof(trace));
++	if (kernel_thread_start(spihid_thread, NULL, &thread) == KERN_SUCCESS) {
++		thread_deallocate(thread);
++	} else {
++		printf("spihid: cannot start the touch screen's thread\n");
++	}
++}
++
++/*
++ * At the run's end and on a panic's way out (osfmk/arm64/loader_return.c): no more polling, a transfer cut off in its
++ * middle ended, and the controller put away (this file's head). Spins, with interrupts off, a bounded time.
++ */
++void
++hakios_spihid_quiesce(void)
++{
++	__atomic_store_n(&leaving, true, __ATOMIC_SEQ_CST);
++	for (unsigned i = 0; i < 100 && __atomic_load_n(&busy, __ATOMIC_SEQ_CST); i++) {
++		spin_us(1000);                  /* (the thread finishing a transaction: 100 ms at most, a stopped core's never ends) */
++	}
++	if (!__atomic_load_n(&pins_found, __ATOMIC_SEQ_CST)) {
++		return;
++	}
++	if (__atomic_load_n(&in_transfer, __ATOMIC_SEQ_CST)) {
++		printf("spihid: at the run's end: a transfer cut off: the serial engine's command cancelled\n");
++		geni_recover();
++	}
++	spihid_put_away();
++}
+diff --git a/drivers/board/spihid_protocol.h b/drivers/board/spihid_protocol.h
+new file mode 100644
+index 00000000..23f2a7b7
+--- /dev/null
++++ b/drivers/board/spihid_protocol.h
+@@ -0,0 +1,168 @@
++/*
++ * Microsoft's HID-over-SPI protocol as the Surface Duo's digitizer (the "D5") speaks it, independent of the
++ * transport: the request for a read, an input's header, the device descriptor, the framing of an output, and a
++ * touch report as one panel's finger.
++ * Written from doctor69/epsilonOS package/EpsilonTouchProbe.cpp (SPDX-License-Identifier: BSD-2-Clause-Patent),
++ * which read this digitizer on the phone. The fields' names are those of Microsoft's hid-over-spi v0.9 as its
++ * Linux driver lists them (spi-hid-protocol.h, spi-hid-device-descriptor.h): facts only, none of its code.
++ * The device descriptor and the reports' layout were seen on a Surface Duo (the first one) with that kernel
++ * extension; this file has only been run on a host (workbench/touch_spihid_test.c).
++ */
++#ifndef HAKIOS_SPIHID_PROTOCOL_H
++#define HAKIOS_SPIHID_PROTOCOL_H
++
++#define SPIHID_READ_PREFIX      5       /* a read: five bytes out, then the device's bytes in, one chip select */
++#define SPIHID_HEADER_BYTES     4
++#define SPIHID_OUTPUT_PREFIX    6
++#define SPIHID_MAX_BODY         8192    /* the largest input this digitizer says it sends (its descriptor's wMaxInputLength) */
++#define SPIHID_SYNC             0x5a
++#define SPIHID_VERSION          2       /* what the D5 says in a header (the specification says 1) */
++#define SPIHID_DESCRIPTOR_REGISTER      1       /* where the device descriptor is asked for (the tree's hid-descr-addr) */
++#define SPIHID_DEFAULT_INPUT_REGISTER   0x1000  /* inputs are read here until the descriptor names another, or when it names 0 */
++
++/* an input's type, the high four bits of its header's first byte */
++#define SPIHID_DATA             1       /* a HID input report */
++#define SPIHID_RESET_RESPONSE   3       /* the first thing said after a reset */
++#define SPIHID_DEVICE_DESCRIPTOR 7
++#define SPIHID_REPORT_DESCRIPTOR 8
++
++/* the two touch reports of the HID report descriptor: one finger of a panel, 15 bits for each coordinate */
++#define SPIHID_REPORT_LEFT      0x40
++#define SPIHID_REPORT_RIGHT     0x42
++#define SPIHID_COORDINATE_MAX   0x7fff
++#define SPIHID_PANELS           2
++
++/* the five bytes that ask for what is at a register: the opcode, the register, and the approval byte */
++static void
++spihid_read_request(uint32_t reg, uint8_t out[SPIHID_READ_PREFIX])
++{
++	out[0] = 0x0b;
++	out[1] = (uint8_t)(reg >> 16);
++	out[2] = (uint8_t)(reg >> 8);
++	out[3] = (uint8_t)reg;
++	out[4] = 0xff;
++}
++
++/*
++ * An input's header: version [3:0] and type [7:4], a fragment number [11:8], the body's length in words of four
++ * bytes [23:12], the sync byte. False: no header, which is what is read while no report waits (all ones on the
++ * phone) -- or one whose body would not fit.
++ */
++static bool
++spihid_header(const uint8_t header[SPIHID_HEADER_BYTES], unsigned *type, uint32_t *length)
++{
++	uint32_t bytes = ((uint32_t)(header[1] >> 4) | (uint32_t)header[2] << 4) * 4;
++
++	if (header[3] != SPIHID_SYNC || (header[0] & 15) != SPIHID_VERSION || bytes == 0 || bytes > SPIHID_MAX_BODY) {
++		return false;
++	}
++	*type = header[0] >> 4;
++	*length = bytes;
++	return true;
++}
++
++/* the device descriptor's fields, each 16 bits, least significant byte first (the D5's order, not the specification's) */
++struct spihid_descriptor {
++	uint16_t length, version;
++	uint16_t report_descriptor_length, report_descriptor_register;
++	uint16_t input_register, max_input;
++	uint16_t output_register, max_output;
++	uint16_t command_register;
++	uint16_t vendor, product, device_version;
++};
++
++/*
++ * The body of an input of type SPIHID_DEVICE_DESCRIPTOR: three bytes (the content's length, which counts them, and
++ * its number), then the descriptor. False: too short to be one.
++ */
++static bool
++spihid_descriptor(const uint8_t *body, uint32_t length, struct spihid_descriptor *descriptor)
++{
++	uint16_t field[12];
++
++	if (length < 3 + sizeof(field)) {
++		return false;
++	}
++	for (unsigned i = 0; i < 12; i++) {
++		field[i] = (uint16_t)(body[3 + 2 * i] | body[4 + 2 * i] << 8);
++	}
++	if (field[0] < sizeof(field)) {
++		return false;
++	}
++	*descriptor = (struct spihid_descriptor){
++		.length = field[0], .version = field[1],
++		.report_descriptor_length = field[2], .report_descriptor_register = field[3],
++		.input_register = field[4], .max_input = field[5],
++		.output_register = field[6], .max_output = field[7],
++		.command_register = field[8],
++		.vendor = field[9], .product = field[10], .device_version = field[11],
++	};
++	return true;
++}
++
++/*
++ * An output to a register, in `out`: the opcode, the register, the version with the padded length's low four bits
++ * above it, the length's other bits, then the body padded with zeros to a multiple of four. How many bytes that
++ * is; 0: it does not fit in `room`.
++ */
++static uint32_t
++spihid_output(uint32_t reg, const uint8_t *body, uint32_t length, uint8_t *out, uint32_t room)
++{
++	uint32_t padded = (length + 3) & ~3u;
++
++	if (padded > 0xfff || SPIHID_OUTPUT_PREFIX + padded > room) {
++		return 0;
++	}
++	out[0] = 0x02;
++	out[1] = (uint8_t)(reg >> 16);
++	out[2] = (uint8_t)(reg >> 8);
++	out[3] = (uint8_t)reg;
++	out[4] = (uint8_t)(SPIHID_VERSION | (padded & 15) << 4);
++	out[5] = (uint8_t)(padded >> 4);
++	for (uint32_t i = 0; i < padded; i++) {
++		out[SPIHID_OUTPUT_PREFIX + i] = i < length ? body[i] : 0;
++	}
++	return SPIHID_OUTPUT_PREFIX + padded;
++}
++
++/* one panel's finger: 0 the left panel, 1 the right; where it is, 0 to SPIHID_COORDINATE_MAX over that panel */
++struct spihid_touch {
++	unsigned panel;
++	bool down;
++	uint16_t x, y;
++};
++
++/*
++ * The body of an input of type SPIHID_DATA as a touch: its third byte is the report's number, then the tip switch
++ * in bit 0 of a byte, then x and y. False: not one of the two touch reports.
++ */
++static bool
++spihid_touch(const uint8_t *body, uint32_t length, struct spihid_touch *touch)
++{
++	if (length < 8 || (body[2] != SPIHID_REPORT_LEFT && body[2] != SPIHID_REPORT_RIGHT)) {
++		return false;
++	}
++	touch->panel = body[2] == SPIHID_REPORT_RIGHT;
++	touch->down = body[3] & 1;
++	touch->x = (uint16_t)((body[4] | body[5] << 8) & SPIHID_COORDINATE_MAX);
++	touch->y = (uint16_t)((body[6] | body[7] << 8) & SPIHID_COORDINATE_MAX);
++	return true;
++}
++
++/*
++ * A report's coordinate as a place on the picture, 0 to 65535: `low` to `high` is the part of the controller's range
++ * the picture covers (a panel whose picture does not fill it). A finger outside that part is at the nearest edge.
++ */
++static uint32_t
++spihid_scale(uint32_t raw, uint32_t low, uint32_t high)
++{
++	if (raw <= low) {
++		return 0;
++	}
++	if (raw >= high) {
++		return 65535;
++	}
++	return (raw - low) * 65535 / (high - low);
++}
++
++#endif /* HAKIOS_SPIHID_PROTOCOL_H */
+diff --git a/include/board/input.h b/include/board/input.h
+index 3243bcb9..d62748b8 100644
+--- a/include/board/input.h
++++ b/include/board/input.h
+@@ -68,6 +68,8 @@ void hakios_rpmh_unlock(void);
+ void hakios_fts_init(void);             /* touchscreen=1: FocalTech FT3658U (feature touch-ft3658u) */
+ void hakios_ft5x06_init(void);          /* touchscreen=1: a FocalTech FT5x06-family controller on I2C (feature touch-ft5x06) */
+ void hakios_ft5x06_quiesce(void);       /* its polling stopped, the chip powered off: at the run's end and on a panic's way out */
++void hakios_spihid_init(void);          /* touchscreen=1: Microsoft's HID-over-SPI digitizer (feature touch-spi-hid) */
++void hakios_spihid_quiesce(void);       /* its polling stopped, the chip held in reset: at the run's end and on a panic's way out */
+ void hakios_goodix_init(void);         /* boot-arg touchscreen=1: the phone's Goodix or FocalTech touch screen */
+ void hakios_goodix_quiesce(void);      /* its polling stopped, the chip powered down: at the run's end and on a panic's way out */
+ void hakios_buttons_init(void);        /* boot-arg buttons=1: the phone's power and volume keys */
+diff --git a/kernel/patches/0001-build.patch b/kernel/patches/0001-build.patch
+index 5309a3cc..cad7ea47 100644
+--- a/kernel/patches/0001-build.patch
++++ b/kernel/patches/0001-build.patch
+@@ -82,7 +82,7 @@ diff --git a/bsd/conf/Makefile.arm64 b/bsd/conf/Makefile.arm64
+ diff --git a/bsd/conf/files b/bsd/conf/files
+ --- a/bsd/conf/files
+ +++ b/bsd/conf/files
+-@@ -108,6 +108,61 @@ bsd/dev/munge.c 			optional config_requires_u32_munging
++@@ -108,6 +108,62 @@ bsd/dev/munge.c 			optional config_requires_u32_munging
+  bsd/dev/unix_startup.c			standard
+  
+  bsd/dev/monotonic.c         optional config_cpu_counters
+@@ -100,6 +100,7 @@ diff --git a/bsd/conf/files b/bsd/conf/files
+ +bsd/dev/board/fastrpc.c	standard
+ +bsd/dev/board/fts.c	standard
+ +bsd/dev/board/ft5x06.c	standard
+++bsd/dev/board/spihid.c	standard
+ +bsd/dev/board/cputop.c	standard
+ +bsd/dev/board/buttons.c	standard
+ +bsd/dev/board/rtc.c	standard
+@@ -144,7 +145,7 @@ diff --git a/bsd/conf/files b/bsd/conf/files
+  
+  bsd/libkern/crc32.c			standard
+  bsd/libkern/random.c			standard
+-@@ -155,6 +210,19 @@ bsd/miscfs/devfs/devfs_vfsops.c		optional devfs
++@@ -155,6 +211,19 @@ bsd/miscfs/devfs/devfs_vfsops.c		optional devfs
+  bsd/miscfs/mockfs/mockfs_fsnode.c	optional mockfs
+  bsd/miscfs/mockfs/mockfs_vfsops.c	optional mockfs
+  bsd/miscfs/mockfs/mockfs_vnops.c	optional mockfs
+@@ -164,7 +165,7 @@ diff --git a/bsd/conf/files b/bsd/conf/files
+  
+  bsd/miscfs/routefs/routefs_ops.c	optional routefs
+  
+-@@ -380,6 +448,7 @@ bsd/security/audit/audit_syscalls.c		standard
++@@ -380,6 +449,7 @@ bsd/security/audit/audit_syscalls.c		standard
+  bsd/security/audit/audit_worker.c		optional config_audit
+  
+  bsd/pthread/pthread_shims.c		standard
+@@ -172,7 +173,7 @@ diff --git a/bsd/conf/files b/bsd/conf/files
+  bsd/pthread/pthread_priority.c		standard
+  bsd/pthread/pthread_workqueue.c		standard
+  
+-@@ -403,6 +472,7 @@ bsd/kern/kern_debug.c			standard
++@@ -403,6 +473,7 @@ bsd/kern/kern_debug.c			standard
+  bsd/kern/kern_symfile.c			standard
+  bsd/kern/kern_descrip.c			standard
+  bsd/kern/kern_guarded.c			standard
+diff --git a/tools/boards.py b/tools/boards.py
+index 2375a80e..2e77a1f4 100755
+--- a/tools/boards.py
++++ b/tools/boards.py
+@@ -143,8 +143,9 @@ BOARD_SCHEMA = {
+             'full_scale': (int, True), 'mount': ([str], True)},
+     'touch': {'serial_engine': (int, True), 'clocks': ([int], True), 'vote_register': (int, True), 'votes': ([int], True),
+               'bus_pins': ([int], True),
+-              'interrupt': (int, True), 'reset': (int, True), 'io_supply': (str, True), 'analog_supply': (str, False),
+-              'analog_enable': (int, False), 'vendor_pins': ([int], False), 'coordinates': ([int], False)},
++              'interrupt': (int, True), 'reset': (int, True), 'io_supply': (str, False), 'analog_supply': (str, False),
++              'analog_enable': (int, False), 'vendor_pins': ([int], False), 'coordinates': ([int], False),
++              'coordinates_min': ([int], False)},
+     # a touch controller on two of the SoC's pins as I2C (board/ft5x06.c): nothing of a serial engine's
+     'touch_i2c': {'sda': (int, True), 'scl': (int, True), 'interrupt': (int, True), 'reset': (int, True),
+                   'address': (int, True), 'contacts': (int, True), 'coordinates': ([int], True),
+@@ -194,6 +195,7 @@ FEATURE_NEEDS = {'bluetooth-wcn-uart': ('pins', 'clocks', 'rpmh', 'spmi'), 'virt
+                  # for a part's supply, and give a device its addresses in the SMMU
+                  'touch-goodix': ('pins', 'clocks', 'rpmh'), 'touch-ft3658u': ('pins', 'clocks', 'rpmh'),
+                  'touch-ft5x06': ('pins',),      # (and rpmh, if its touch_i2c names a supply: feature_needs())
++                 'touch-spi-hid': ('pins', 'clocks'),    # (no rpmh: board/spihid.c switches no supply)
+                  'speaker-aw88261': ('pins', 'clocks', 'rpmh', 'smmu'), 'haptic-aw86927': ('pins',),
+                  'imu-lsm6dso': ('pins',), 'imu-bmi160': ('pins',),
+                  'adsp': ('rpmh', 'ipc'), 'wifi-wcn6750': ('rpmh', 'pins', 'spmi', 'ipc', 'smmu'), 'mic-wcd938x': ('pins', 'lpass'),
+@@ -217,6 +219,7 @@ FEATURE_BOOTARGS = {
+     'touch-goodix': 'touchscreen=1',
+     'touch-ft3658u': 'touchscreen=1',
+     'touch-ft5x06': 'touchscreen=-1 looks; touchscreen=1',
++    'touch-spi-hid': 'touchscreen=-1 looks; touchscreen=1',
+     'speaker-aw88261': 'speaker_probe=N looks; sound=N with adsp=1',
+     'haptic-aw86927': 'haptic=N',
+     'imu-lsm6dso': 'sensors=1 looks; sensors=2 follows the orientation',
+@@ -234,11 +237,15 @@ PART_DRIVERS = ('bluetooth', 'touch', 'speaker', 'haptic', 'imu', 'torch', 'came
+ FEATURE_NEEDS_OF_BOARD = {'bluetooth-wcn-uart': 'bluetooth', 'gpu-a660': 'gpu', 'adsp': 'adsp', 'buttons-pmic': 'buttons', 'torch-pm8350c': 'torch',
+                           'haptic-aw86927': 'haptic', 'speaker-aw88261': 'speaker', 'mic-wcd938x': 'mic', 'touch-goodix': 'touch',
+                           'touch-ft3658u': 'touch', 'touch-ft5x06': 'touch_i2c', 'camera-sm7325': 'camera', 'imu-lsm6dso': 'imu',
+-                          'imu-bmi160': 'imu', 'bluetooth-wcn6750': 'bt_wcn6750'}
+-# ... and what a controller's driver uses of [touch] beyond what every one needs
+-TOUCH_NEEDS = {'touch-goodix': ('analog_enable', 'vendor_pins', 'coordinates'), 'touch-ft3658u': ('analog_supply',)}
++                          'imu-bmi160': 'imu', 'bluetooth-wcn6750': 'bt_wcn6750', 'touch-spi-hid': 'touch'}
++# ... and what a controller's driver uses of [touch] beyond what every one needs (touch-spi-hid's analog_enable is its
++# wake pin; it switches no supply, so it needs none named)
++TOUCH_NEEDS = {'touch-goodix': ('io_supply', 'analog_enable', 'vendor_pins', 'coordinates'),
++               'touch-ft3658u': ('io_supply', 'analog_supply'), 'touch-spi-hid': ('analog_enable',)}
+ # the touch controllers' drivers, each a feature: a board has one controller (board/drivers.c starts one)
+-TOUCH_CHIPS = ('touch-goodix', 'touch-ft3658u', 'touch-ft5x06')
++TOUCH_CHIPS = ('touch-goodix', 'touch-ft3658u', 'touch-ft5x06', 'touch-spi-hid')
++# ... and those of them that vote for the wrapper's two core clocks as well: five votes, not three
++TOUCH_FIVE_VOTES = ('touch-goodix', 'touch-ft3658u')
+ # what a chip of the FT5x06 family can say (board/ft5x06_report.h): so many fingers, coordinates of 12 bits; and the
+ # analog supply its data sheets allow, 2.6 to 3.6 V
+ FT5X06_CONTACTS, FT5X06_COORDINATE_MAX, FT5X06_ANALOG_MV = 10, 0xfff, (2600, 3600)
+@@ -415,6 +422,10 @@ def features_text():
+             'features: a board has them by giving the section. `display-scan` follows a video panel\'s readout as well.',
+             '`touch-ft5x06` needs `[rpmh]` in the SoC file as well when its `[touch_i2c]` names a regulator',
+             '(`io_supply`, `analog_supply` with `analog_millivolts`): a supply that is always on is not named.',
++            '`touch-spi-hid` names no supply in `[touch]` (its driver switches none) and its `analog_enable` is the wake pin;',
++            'on a SoC whose wrapper has no core clocks to vote for it gives three `votes`: the two bus clocks and the engine.',
++            'Where the shown picture does not fill the panel its `coordinates_min` and `coordinates` are the part of the',
++            'controller\'s range the picture covers.',
+             '',
+             '"nothing" is what the checker asks for, not what the driver needs of the phone. `modem-sm7325` has',
+             'where an SM7325 keeps its shared memory, its command database and the modem\'s memory in its code',
+@@ -765,14 +776,22 @@ def load(problems=None):
+                 problems.add(f'{rel} [touch]', 'bus_pins are four, vendor_pins two; every pin is a different pin of the SoC, 0 to 255')
+             if 'coordinates' in touch and (len(touch['coordinates']) != 2 or 0 in touch['coordinates']):
+                 problems.add(f'{rel} [touch]', 'coordinates are the largest x and y the controller reports: two numbers, not 0')
++            elif 'coordinates_min' in touch and (len(touch['coordinates_min']) != 2 or 'coordinates' not in touch or any(
++                    low >= high for low, high in zip(touch['coordinates_min'], touch['coordinates']))):
++                problems.add(f'{rel} [touch]', 'coordinates_min are the x and y the shown picture starts at (touch-spi-hid): '
++                             'two numbers, each less than that of coordinates')
+             if not 0 < touch['vote_register'] < 0x100000 or touch['vote_register'] & 3:
+                 problems.add(f'{rel} [touch]', 'vote_register is an offset in the clock controller: a register\'s, not 0')
+             # (the drivers map 0x100000 of the clock controller; the engine's clock has its rate registers up to 0xbc after it)
+             if len(touch['clocks']) != 3 or any(not 0 < offset < 0x100000 for offset in touch['clocks']) or \
+                     len(set(touch['clocks'])) != 3 or touch['clocks'][2] > 0x100000 - 0xc0:
+                 problems.add(f'{rel} [touch]', 'clocks are three different offsets in the clock controller: the two bus clocks, the engine\'s own')
+-            if len(touch['votes']) != 5 or any(not 0 <= bit <= 31 for bit in touch['votes']) or len(set(touch['votes'])) != 5:
+-                problems.add(f'{rel} [touch]', 'votes are five different bits of the vote register, 0 to 31')
++            # (three: a SoC whose wrapper has no core clocks to vote for, as the SM8150 -- the two bus clocks and the engine)
++            counts = (5,) if any(chip in data.get('features', []) for chip in TOUCH_FIVE_VOTES) else (3, 5)
++            if len(touch['votes']) not in counts or any(not 0 <= bit <= 31 for bit in touch['votes']) or \
++                    len(set(touch['votes'])) != len(touch['votes']):
++                problems.add(f'{rel} [touch]', 'votes are five different bits of the vote register, 0 to 31 (three for touch-spi-hid '
++                             'on a SoC without the two core clocks)')
+             if touch['serial_engine'] == 0 or touch['serial_engine'] & 0xfff:
+                 problems.add(f'{rel} [touch]', 'serial_engine is where the engine\'s registers are: a page\'s address, not 0')
+         wired = data.get('touch_i2c')
+@@ -1149,18 +1168,20 @@ def table_text(socs, boards):
+         if touch:
+             pins, clocks = touch['bus_pins'], touch['clocks']
+             straps = touch.get('vendor_pins', [-1, -1])
+-            supplies = f'.io_supply = {c_string(touch["io_supply"])}' + (
+-                f', .analog_supply = {c_string(touch["analog_supply"])}' if 'analog_supply' in touch else '')
++            votes = ([0xff, 0xff] if len(touch['votes']) == 3 else []) + list(touch['votes'])    # (no core clocks: board.h)
++            supplies = ', '.join(f'.{key} = {c_string(touch[key])}' for key in ('io_supply', 'analog_supply') if key in touch)
+             out += [
+                 '\t\t.touch = {',
+                 f'\t\t\t.serial_engine = {touch["serial_engine"]:#010x},',
+                 f'\t\t\t.m_ahb_clock = {clocks[0]:#x}, .s_ahb_clock = {clocks[1]:#x}, .se_clock = {clocks[2]:#x},',
+-                f'\t\t\t.vote_register = {touch["vote_register"]:#x}, .vote = {{ {", ".join(str(bit) for bit in touch["votes"])} }},',
++                f'\t\t\t.vote_register = {touch["vote_register"]:#x}, .vote = {{ {", ".join(str(bit) for bit in votes)} }},',
+                 f'\t\t\t.data_in = {pins[0]}, .data_out = {pins[1]}, .clock = {pins[2]}, .chip_select = {pins[3]},',
+                 f'\t\t\t.interrupt = {touch["interrupt"]}, .reset = {touch["reset"]},',
+                 f'\t\t\t.analog_enable = {touch.get("analog_enable", -1)}, .vendor_pin = {{ {straps[0]}, {straps[1]} }},',
+-                f'\t\t\t{supplies},',
++                *([f'\t\t\t{supplies},'] if supplies else []),
+                 f'\t\t\t.max_x = {touch.get("coordinates", [0, 0])[0]}, .max_y = {touch.get("coordinates", [0, 0])[1]},',
++                *([f'\t\t\t.min_x = {touch["coordinates_min"][0]}, .min_y = {touch["coordinates_min"][1]},']
++                  if 'coordinates_min' in touch else []),
+                 '\t\t},',
+             ]
+         wired = board.get('touch_i2c')
+diff --git a/tools/bootargs.py b/tools/bootargs.py
+index 8a03eaf6..70caab68 100755
+--- a/tools/bootargs.py
++++ b/tools/bootargs.py
+@@ -130,7 +130,7 @@ def collect():
+ B = 'bsd/dev/board/'
+ AREAS = [
+     ('Display, graphics and input', ('iokit/Kernel/MiniIOMobileFramebuffer', 'iokit/Kernel/MiniIOSurface', 'iokit/Kernel/BoardGPU',
+-                                     B + 'adreno', B + 'backlight', B + 'input', B + 'drivers', B + 'goodix', B + 'fts', B + 'ft5x06',
++                                     B + 'adreno', B + 'backlight', B + 'input', B + 'drivers', B + 'goodix', B + 'fts', B + 'ft5x06', B + 'spihid',
+                                      B + 'buttons', B + 'virtio_input', B + 'imu', B + 'ssc', B + 'fastrpc', B + 'hid',
+                                      'iokit/Kernel/MiniIOHIDResource')),
+     ('Power, CPU and temperature', (B + 'cpufreq', B + 'scmi_perf', B + 'ddr', B + 'bench', B + 'thermal', B + 'cputop',
+diff --git a/tools/logcheck.py b/tools/logcheck.py
+index 675c4b17..ba4e921b 100755
+--- a/tools/logcheck.py
++++ b/tools/logcheck.py
+@@ -48,6 +48,7 @@ PARTS = [
+     ('Touch (Goodix)', 'goodix', [r'touch screen ready'], [r'failed', r'no (goodix|focaltech) touch screen']),
+     ('Touch (FocalTech)', 'fts', [r'touchscreen ready'], [r'stopped after repeated', r'failed', r'touchscreen unavailable']),
+     ('Touch (FocalTech on I2C)', 'ft5x06', [r'touch screen ready'], [r'stopped: the chip does not come back', r'touch screen unavailable']),
++    ('Touch (HID over SPI)', 'spihid', [r'touch screen ready'], [r'stopped after repeated', r'touch screen unavailable']),
+     ('Touch (FocalTech firmware)', 'focaltech', [], [r'failed', r'is not started']),
+     ('Buttons', 'buttons', [r'believed from here on'],
+      [r'giving up', r'of the arbiter only: no buttons', r'which has no keys this driver reads', r'has not been read for']),
+diff --git a/workbench/README.md b/workbench/README.md
+index 2231e2f1..0723a75e 100644
+--- a/workbench/README.md
++++ b/workbench/README.md
+@@ -35,6 +35,7 @@ installed is left out, and said.
+ | `touch_fts_reports_test.c` | The FT3658U driver and its protocol (`board/fts_protocol.h`), compiled as they are, given the reports the controller sends | A report decoded whole before any finger moves: the wrong length, more fingers than there are, a finger twice, an event that is none, a position off the panel, or a count that is not its fingers' refused, changing nothing; the first slot without a finger's number ends it; fingers become touch-downs, moves either way and a lift once, scaled and mirrored; the CRC-16, and all 0xff that is no report. |
+ | `touch_fts_thread_test.c` | The FT3658U driver's thread, compiled as it is, against a model of the controller behind its SPI transfer, of the pins' and the clock controller's registers, and of RPMh | A finger whose reads fail, at once or slowly, is lifted after a quarter of a second, not after 125 failed polls, and one bad read lifts nothing; the resets counted against the controller are forgotten after a minute without a failure, the phone idle, and four troubles in a row still end the polling; when bring-up fails, the analog supply is refused or the polling gives up, and at the run's end (`hakios_fts_quiesce()`), the controller is powered off: in reset, the analog then the I/O supply's vote withdrawn (at the run's end without RPMh's lock), only the clock votes it added dropped, the pins as found; at the run's end no more polling, a transfer the thread was stopped in ended (the engine's command cancelled, or chip select raised by hand), within a bounded time; the panel's size is the board's coordinates (1080 x 2400 without), and the transfer by hand never drives the chip's data output. |
+ | `touch_ft5x06_test.c` | The FT5x06 family's I2C driver, compiled as it is, against the model of the pins with the controller on two of them (an I2C device that answers only while it has its supplies and its reset is let go, and not for a while after; its identity, mode and reports), and a stand-in for RPMh | Nothing without the boot argument or `touch-i2c { }`; `touchscreen=-1` reads the identity and powers, configures and writes nothing; the bring-up's steps in order, the supplies and the reset as the driver's head says, stopped where `ft5x06_steps` says; a chip without firmware, in its factory mode, of an unnamed identity, a supply RPMh refuses; one finger and up to ten with exact positions, numbers and down, move and up, mirrored by `touch_flip`; a second phone with the part at another address on other pins, five fingers and no regulator; reports that cannot be ones change nothing; a silent finger is lifted after a quarter of a second, not by a few bad reads; a chip that stops answering is given up and powered off, one that a reset brings back is read again, four troubles end it; a bus not at rest is not driven; at the run's end (`hakios_ft5x06_quiesce()`) no more reads, nothing posted, the chip powered off without RPMh's lock and the pins as found, also with the thread stopped in the middle of a byte or of taking the pins. |
++| `touch_spihid_test.c` | The HID-over-SPI protocol of the Surface Duo's digitizer (`board/spihid_protocol.h`), as it is | An input's header taken apart, and refused with another sync byte, version or a length of none; the device descriptor a Surface Duo gave, field by field, and one too short; a finger of the left and of the right panel, down and lifted, and a report that is neither's; the request for the device descriptor, byte for byte, and an output padded to four; a position on a picture that does not fill the panel, and beside it. The driver's thread (`board/spihid.c`) is not run here. |
+ | `geni_se_test.c` | What every serial engine of the QUP has (`board/geni_se.h`), against `geni_model.h` | Refused, nothing written, for firmware of another protocol, no FIFO interface, FIFOs too small or narrow; the FIFO's depth read from the wider field from QUP 3.10 on; set up for FIFO mode as `qcom-geni-se.c`'s `geni_se_init()` sets it, and every register it wrote put back as it was found, once though set up twice; the packing vectors of `geni_se_config_packing()` for bytes either way round, 16- and 32-bit words, and what four vectors cannot say refused; the clock's preset rate and divider for a rate, exact or nearest from below, never faster, none past 12 bits; a command cancelled, aborted when it takes no cancel, and said when it takes neither; an engine not mapped, nothing read or written. |
+ | `geni_i2c_test.c` | I2C through a serial engine, polled (`board/geni_i2c.h`), against `geni_model.h` with a device on the bus | Set up at 100 kHz, 400 kHz or 1 MHz from 19.2 or 32 MHz with the divider and SCL counts of Linux's `i2c-qcom-geni.c`, FIFO mode, bytes most significant bit first; refused, nothing written, for a rate or clock without counts and for other firmware; registers written and read back, the bus held between the two and stopped after; 100 bytes each way, never more than the TX FIFO holds; reads of 1 to 7 bytes, nothing past their end; no device at the address said apart from one that stops taking data, and only the second cancelled; a stray start or stop, arbitration lost, an illegal command; a device that holds the bus, cancelled, aborted, or said; a read ended short; a FIFO status past its depth; a busy engine, a message of no bytes, refused before anything is written; everything it wrote put back on release; an engine not mapped, nothing read or written. |
+ | `geni_uart_test.c` | A UART through a serial engine, polled (`board/geni_uart.h`), against `geni_model.h` with UART firmware | Set up as Linux's `qcom_geni_serial.c` sets one up -- 8N1, CTS minded or not, sixteen characters' silence, the RX watermarks, both sequencers' clocks -- and the read started, stopped first when set up again; 16 or 32 samples a bit by the QUP's version; refused, nothing written, for other firmware or a clock there is not; bytes sent as one command, more than the TX FIFO holds and never past it, an old done not taken for a new command's; an error, a line held, a FIFO that stays full, each said and cancelled; bytes read, a last word part full, one that says five bytes thrown away, the read's errors cleared; the read stopped and started again with nothing of before left, aborted when it takes no cancel, not started over one that takes neither; everything put back on release; an engine not mapped, nothing read or written. |
+diff --git a/workbench/board_test.c b/workbench/board_test.c
+index e2bcea47..eb827276 100644
+--- a/workbench/board_test.c
++++ b/workbench/board_test.c
+@@ -241,7 +241,7 @@ table(void)
+ 		    b->spmi.channels != 0), "%s: a driver that writes to a PMIC without the arbiter's channels", b->name);
+ 		CHECK(!(b->features & (HAKIOS_HAS_TOUCH_GOODIX | HAKIOS_HAS_TOUCH_FT3658U | HAKIOS_HAS_SPEAKER_AW88261 |
+ 		    HAKIOS_HAS_HAPTIC_AW86927 | HAKIOS_HAS_CAMERA_SM7325 | HAKIOS_HAS_MIC_WCD938X | HAKIOS_HAS_WIFI_WCN6750 |
+-		    HAKIOS_HAS_IMU_LSM6DSO | HAKIOS_HAS_IMU_BMI160 | HAKIOS_HAS_TOUCH_FT5X06)) || b->pins.tlmm != 0,
++		    HAKIOS_HAS_IMU_LSM6DSO | HAKIOS_HAS_IMU_BMI160 | HAKIOS_HAS_TOUCH_FT5X06 | HAKIOS_HAS_TOUCH_SPI_HID)) || b->pins.tlmm != 0,
+ 		    "%s: a driver that drives the SoC's pins without pins { }", b->name);
+ 		CHECK(!(b->features & (HAKIOS_HAS_TOUCH_GOODIX | HAKIOS_HAS_TOUCH_FT3658U | HAKIOS_HAS_SPEAKER_AW88261 |
+ 		    HAKIOS_HAS_CAMERA_SM7325)) || b->clocks.gcc != 0, "%s: a driver that switches a bus's clocks on without clocks { }",
+@@ -278,6 +278,9 @@ table(void)
+ 		    b->touch.vendor_pin[1] >= 0), "%s: the Goodix driver without its analog supply's pin and the two straps", b->name);
+ 		CHECK(!(b->features & HAKIOS_HAS_TOUCH_FT3658U) || b->touch.analog_supply != NULL,
+ 		    "%s: the FT3658U's driver without its analog supply", b->name);
++		CHECK(!(b->features & HAKIOS_HAS_TOUCH_SPI_HID) || (b->clocks.gcc != 0 && b->touch.serial_engine != 0 &&
++		    b->touch.se_clock != 0 && b->touch.analog_enable >= 0 && b->touch.io_supply == NULL && b->touch.analog_supply == NULL),
++		    "%s: the HID-over-SPI driver without its wiring or its wake pin, or with a supply named for it", b->name);
+ 		CHECK(!(b->features & HAKIOS_HAS_TOUCH_FT5X06) || (b->touch_i2c.sda != b->touch_i2c.scl && b->touch_i2c.address != 0 &&
+ 		    b->touch_i2c.interrupt != b->touch_i2c.reset && b->touch_i2c.contacts >= 1 && b->touch_i2c.contacts <= 10 &&
+ 		    b->touch_i2c.max_x != 0 && b->touch_i2c.max_x <= 0xfff && b->touch_i2c.max_y != 0 && b->touch_i2c.max_y <= 0xfff),
+@@ -312,7 +315,8 @@ table(void)
+ 		}
+ 		CHECK(!(b->features & HAKIOS_HAS_VIRTIO) || !(b->features & ~HAKIOS_HAS_VIRTIO), "%s: virtio beside a phone's parts",
+ 		    b->name);
+-		CHECK(__builtin_popcount(b->features & (HAKIOS_HAS_TOUCH_GOODIX | HAKIOS_HAS_TOUCH_FT3658U | HAKIOS_HAS_TOUCH_FT5X06)) <= 1,
++		CHECK(__builtin_popcount(b->features & (HAKIOS_HAS_TOUCH_GOODIX | HAKIOS_HAS_TOUCH_FT3658U | HAKIOS_HAS_TOUCH_FT5X06 |
++		    HAKIOS_HAS_TOUCH_SPI_HID)) <= 1,
+ 		    "%s lists two touch controllers", b->name);
+ 		for (unsigned j = 0; j < i; j++) {
+ 			CHECK(strcmp(b->name, hakios_boards[j].name) != 0, "%s is there twice", b->name);
+diff --git a/workbench/boards_test.py b/workbench/boards_test.py
+index d0bd3b8c..e8eb34eb 100755
+--- a/workbench/boards_test.py
++++ b/workbench/boards_test.py
+@@ -986,6 +986,42 @@ class Generate(Sandbox):
+         self.assertEqual(self.problems(), '')
+         self.assertIn('.analog_enable = -1, .vendor_pin = { -1, -1 },', boards.table_text(*boards.load()))
+ 
++    def test_the_hid_over_spi_touch_driver_names_no_supply_and_takes_three_votes(self):
++        self.board('"cpufreq-epss"', '"cpufreq-epss", "touch-spi-hid"')
++        self.soc('\tthermal {', '\tpins {\n\t\ttlmm = <0xf100000>;\n\t};\n\tthermal {')
++        # (no rpmh { } asked for: the driver switches no supply)
++        self.assertEqual(self.problems(), 'devices/phone/board.dts: feature "touch-spi-hid" needs touch { } in the board file')
++        path = self.dir / 'devices/phone/board.dts'
++        plain = path.read_text()
++        wiring = ('/ {\n\ttouch {\n\t\tserial-engine = <0x89c000>;\n\t\tclocks = <0x17004 0x17008 0x17994>;\n\t\tvote-register = <0x5200c>;\n'
++                  '\t\tvotes = <6 7 17>;\n\t\tbus-pins = <98 99 100 101>;\n\t\tinterrupt = <3>;\n\t\treset = <0>;\n')
++        end = '\t};\n};\n'
++        path.write_text(plain + wiring + end)
++        self.assertEqual(self.problems(), 'devices/phone/board.dts: feature "touch-spi-hid" needs analog-enable in touch { } of the board file')
++        path.write_text(plain + wiring + '\t\tanalog-enable = <1>;\n' + end)
++        self.assertEqual(self.problems(), '')
++        table = boards.table_text(*boards.load())
++        # three votes: the two core clocks' places say "none"; and no supply is in the table
++        self.assertIn('.vote_register = 0x5200c, .vote = { 255, 255, 6, 7, 17 },', table)
++        self.assertIn('.analog_enable = 1, .vendor_pin = { -1, -1 },\n\t\t\t.max_x = 0, .max_y = 0,', table)
++        # a picture that does not fill the panel: where it starts and ends in the controller's range
++        window = '\t\tanalog-enable = <1>;\n\t\tcoordinates-min = <6311 73>;\n'
++        path.write_text(plain + wiring + window + end)
++        self.assertIn('coordinates-min are the x and y the shown picture starts at', self.problems())
++        path.write_text(plain + wiring + window + '\t\tcoordinates = <26409 73>;\n' + end)
++        self.assertIn('coordinates-min are the x and y the shown picture starts at', self.problems())
++        path.write_text(plain + wiring + window + '\t\tcoordinates = <26409 32695>;\n' + end)
++        self.assertEqual(self.problems(), '')
++        self.assertIn('.max_x = 26409, .max_y = 32695,\n\t\t\t.min_x = 6311, .min_y = 73,', boards.table_text(*boards.load()))
++        path.write_text(plain + wiring.replace('votes = <6 7 17>;', 'votes = <6 7 17 18>;') + '\t\tanalog-enable = <1>;\n' + end)
++        self.assertIn('votes are five different bits of the vote register', self.problems())
++        # the drivers that vote for the core clocks and switch a supply are not served by that wiring
++        path.write_text((plain + wiring + '\t\tanalog-enable = <1>;\n' + end).replace('"touch-spi-hid"', '"touch-ft3658u"'))
++        said = self.problems()
++        self.assertIn('votes are five different bits of the vote register', said)
++        self.assertIn('feature "touch-ft3658u" needs rpmh { } in soc.dtsi', said)
++        self.assertIn('feature "touch-ft3658u" needs io-supply and analog-supply in touch { } of the board file', said)
++
+     def test_a_touch_controller_on_i2c_needs_its_wiring_and_rpmh_only_for_a_supply_it_names(self):
+         self.board('"cpufreq-epss"', '"cpufreq-epss", "touch-ft5x06"')
+         said = self.problems()
+diff --git a/workbench/drivers_kconfig_test.c b/workbench/drivers_kconfig_test.c
+index 8aca6823..3b3909b3 100644
+--- a/workbench/drivers_kconfig_test.c
++++ b/workbench/drivers_kconfig_test.c
+@@ -18,7 +18,7 @@ STARTS(hakios_bt_uart_init)
+ STARTS(hakios_bt_wcn6750_init) STARTS(hakios_hid_init)
+ STARTS(hakios_scmi_perf_init)
+ STARTS(hakios_input_init) STARTS(hakios_cpufreq_init) STARTS(hakios_virtio_input_init) STARTS(hakios_fts_init)
+-STARTS(hakios_ft5x06_init)
++STARTS(hakios_ft5x06_init) STARTS(hakios_spihid_init)
+ STARTS(hakios_goodix_init) STARTS(hakios_prof_start) STARTS(hakios_buttons_init) STARTS(hakios_rtc_init) STARTS(hakios_battery_init)
+ STARTS(hakios_ufs_init) STARTS(hakios_net_init) STARTS(hakios_adreno_init) STARTS(hakios_backlight_init)
+ STARTS(hakios_thermal_init) STARTS(hakios_wifi_init) STARTS(hakios_adsp_init) STARTS(hakios_mpss_init) STARTS(hakios_audio_init)
+diff --git a/workbench/drivers_list_test.c b/workbench/drivers_list_test.c
+index 56925ec2..651f177b 100644
+--- a/workbench/drivers_list_test.c
++++ b/workbench/drivers_list_test.c
+@@ -18,7 +18,7 @@ STARTS(hakios_bt_uart_init)
+ STARTS(hakios_bt_wcn6750_init) STARTS(hakios_hid_init)
+ STARTS(hakios_scmi_perf_init)
+ STARTS(hakios_input_init) STARTS(hakios_cpufreq_init) STARTS(hakios_virtio_input_init) STARTS(hakios_fts_init)
+-STARTS(hakios_ft5x06_init)
++STARTS(hakios_ft5x06_init) STARTS(hakios_spihid_init)
+ STARTS(hakios_goodix_init) STARTS(hakios_prof_start) STARTS(hakios_buttons_init) STARTS(hakios_rtc_init) STARTS(hakios_battery_init)
+ STARTS(hakios_ufs_init) STARTS(hakios_net_init) STARTS(hakios_adreno_init) STARTS(hakios_backlight_init)
+ STARTS(hakios_thermal_init) STARTS(hakios_wifi_init) STARTS(hakios_adsp_init) STARTS(hakios_mpss_init) STARTS(hakios_audio_init)
+@@ -77,6 +77,7 @@ all_once(const char *touch)
+ 	CHECK(times("hakios_fts_init ") == (strcmp(touch, "hakios_fts_init ") == 0), "the FT3658U's driver: %s", started);
+ 	CHECK(times("hakios_goodix_init ") == (strcmp(touch, "hakios_goodix_init ") == 0), "the Goodix driver: %s", started);
+ 	CHECK(times("hakios_ft5x06_init ") == (strcmp(touch, "hakios_ft5x06_init ") == 0), "the FT5x06 family's driver: %s", started);
++	CHECK(times("hakios_spihid_init ") == 0, "the HID-over-SPI driver, which no test phone lists: %s", started);
+ 	/* what the order is for */
+ 	before("hakios_input_init ", "hakios_virtio_input_init ");    /* the queue before whoever feeds it */
+ 	before("hakios_input_init ", "hakios_buttons_init ");
+diff --git a/workbench/porting_test.sh b/workbench/porting_test.sh
+index 464ff0e2..9f56359b 100755
+--- a/workbench/porting_test.sh
++++ b/workbench/porting_test.sh
+@@ -182,7 +182,8 @@ main(int argc, char **argv)
+ 	    b->buttons.pon_name ? b->buttons.pon_name : "-", b->buttons.volume_up,
+ 	    b->buttons.volume_up_name ? b->buttons.volume_up_name : "-");
+ 	printf("epss=%d touch=%d torch=%d\n", hakios_board_has(HAKIOS_HAS_CPUFREQ_EPSS), hakios_board_has(HAKIOS_HAS_TOUCH_GOODIX) ||
+-	    hakios_board_has(HAKIOS_HAS_TOUCH_FT3658U) || hakios_board_has(HAKIOS_HAS_TOUCH_FT5X06), hakios_board_has(HAKIOS_HAS_TORCH_PM8350C));
++	    hakios_board_has(HAKIOS_HAS_TOUCH_FT3658U) || hakios_board_has(HAKIOS_HAS_TOUCH_FT5X06) ||
++	    hakios_board_has(HAKIOS_HAS_TOUCH_SPI_HID), hakios_board_has(HAKIOS_HAS_TORCH_PM8350C));
+ 	return 0;
+ }
+ EOF
+diff --git a/workbench/run.sh b/workbench/run.sh
+index 4ddbfe80..c8f39533 100755
+--- a/workbench/run.sh
++++ b/workbench/run.sh
+@@ -144,7 +144,7 @@ scenarios() {
+ 		timeout 120 $runner "$binary" "$scenario" || failed=1
+ 	done
+ }
+-for test in bt_uart_test bt_hci_test bt_qca_test bt_queue_test bt_host_test bt_wcn6750_test loader_test loader_window_test loader_download_test loader_dsu_test loader_log_partition_test loader_own_partition_test board_test drivers_list_test touch_goodix_wiring_test touch_fts_wiring_test touch_fts_read_test touch_goodix_poll_test touch_reports_test touch_fts_reports_test touch_fts_thread_test touch_ft5x06_test geni_se_test geni_i2c_test geni_uart_test geni_spi_test spmi_test cmd_db_test rpmh_test tlmm_test tlmm_tiles_test qcom_cc_test qcom_pll_test qcom_vreg_test qcom_icc_test i2c_gpio_test smem_test glink_queue_test qrtr_frame_test mdt_test ipc_test backlight_driver_test thermal_driver_test cpufreq_driver_test ddr_driver_test buttons_driver_test rtc_driver_test torch_driver_test battery_driver_test plug_watch_test haptic_driver_test imu_driver_test adreno_driver_test cell_driver_test mpss_driver_test nas_test loc_xtra_test speaker_driver_test scmi_perf_test audio_device_test station_test apple80211_test lx_test camera_wiring_test camera_driver_test sound_driver_test wifi_driver_test mic_driver_test adsp_driver_test sparse_driver_test ufs_driver_test ufs_whitelist_test ufs_native_read_test input_queue_test guard_test gic_v3_irq_test psci_smp_test a64emu_test user_exception_trace_test memory_floor_test sandbox_blastdoor_test drivers_kconfig_test orientation_test sensor_axes_test sensors_test lsm6dso_test bmi160_test example_led_test; do
++for test in bt_uart_test bt_hci_test bt_qca_test bt_queue_test bt_host_test bt_wcn6750_test loader_test loader_window_test loader_download_test loader_dsu_test loader_log_partition_test loader_own_partition_test board_test drivers_list_test touch_goodix_wiring_test touch_fts_wiring_test touch_fts_read_test touch_goodix_poll_test touch_reports_test touch_fts_reports_test touch_fts_thread_test touch_ft5x06_test touch_spihid_test geni_se_test geni_i2c_test geni_uart_test geni_spi_test spmi_test cmd_db_test rpmh_test tlmm_test tlmm_tiles_test qcom_cc_test qcom_pll_test qcom_vreg_test qcom_icc_test i2c_gpio_test smem_test glink_queue_test qrtr_frame_test mdt_test ipc_test backlight_driver_test thermal_driver_test cpufreq_driver_test ddr_driver_test buttons_driver_test rtc_driver_test torch_driver_test battery_driver_test plug_watch_test haptic_driver_test imu_driver_test adreno_driver_test cell_driver_test mpss_driver_test nas_test loc_xtra_test speaker_driver_test scmi_perf_test audio_device_test station_test apple80211_test lx_test camera_wiring_test camera_driver_test sound_driver_test wifi_driver_test mic_driver_test adsp_driver_test sparse_driver_test ufs_driver_test ufs_whitelist_test ufs_native_read_test input_queue_test guard_test gic_v3_irq_test psci_smp_test a64emu_test user_exception_trace_test memory_floor_test sandbox_blastdoor_test drivers_kconfig_test orientation_test sensor_axes_test sensors_test lsm6dso_test bmi160_test example_led_test; do
+ 	source=$HERE/$test.c
+ 	[ -f "$source" ] || source=$EXAMPLES/$test.c
+ 	echo "== $test (host${SANITIZE[0]:+, sanitizers})"
+diff --git a/workbench/touch_spihid_test.c b/workbench/touch_spihid_test.c
+new file mode 100644
+index 00000000..bc55e358
+--- /dev/null
++++ b/workbench/touch_spihid_test.c
+@@ -0,0 +1,162 @@
++/*
++ * The HID-over-SPI protocol of the Surface Duo's touch digitizer (drivers/board/spihid_protocol.h), as it is, in a
++ * host program: an input's header taken apart and refused when it is none; the device descriptor a Surface Duo
++ * gave, field by field; a touch report of the left and of the right panel, a finger down and lifted; and what goes
++ * out, byte for byte. The descriptor's bytes are from that phone's log (a kernel extension of epsilonOS read them);
++ * the driver's thread (drivers/board/spihid.c) is not run here, and nothing here has met the controller.
++ *
++ *   touch_spihid_test SCENARIO
++ */
++#include "fakekernel.h"
++
++#include "board/spihid_protocol.h"
++
++static int failures;
++#define CHECK(cond, ...) do { if (!(cond)) { failures++; fprintf(stderr, "FAIL %s:%d: %s: ", __FILE__, __LINE__, #cond); \
++	fprintf(stderr, __VA_ARGS__); fprintf(stderr, "\n"); } } while (0)
++
++/* a header: version 2 with the type above it, the length in words of four bytes from bit 12, the sync byte */
++static void
++headers(void)
++{
++	static const uint8_t touch[4] = { 0x12, 0x20, 0x00, 0x5a }, descriptor[4] = { 0x72, 0x80, 0x00, 0x5a };
++	static const uint8_t largest[4] = { 0x12, 0x00, 0x80, 0x5a }, idle[4] = { 0xff, 0xff, 0xff, 0xff };
++	unsigned type = 99;
++	uint32_t length = 99;
++	uint8_t bad[4];
++
++	CHECK(spihid_header(touch, &type, &length) && type == SPIHID_DATA && length == 8, "a touch report: %u, %u", type, length);
++	CHECK(spihid_header(descriptor, &type, &length) && type == SPIHID_DEVICE_DESCRIPTOR && length == 32,
++	    "the device descriptor: %u, %u", type, length);
++	CHECK(spihid_header(largest, &type, &length) && length == SPIHID_MAX_BODY, "the largest body: %u", length);
++	type = length = 99;
++	memcpy(bad, touch, 4);
++	bad[3] = 0xa5;
++	CHECK(!spihid_header(bad, &type, &length), "another sync byte");
++	CHECK(!spihid_header(idle, &type, &length), "what is read while no report waits");
++	memcpy(bad, touch, 4);
++	bad[0] = 0x11;
++	CHECK(!spihid_header(bad, &type, &length), "version 1");
++	memcpy(bad, touch, 4);
++	bad[1] = 0x00;
++	CHECK(!spihid_header(bad, &type, &length), "a body of no bytes");
++	memcpy(bad, largest, 4);
++	bad[1] = 0x10;
++	CHECK(!spihid_header(bad, &type, &length), "a body larger than the buffer");
++	CHECK(type == 99 && length == 99, "and what was given is left as it was: %u, %u", type, length);
++}
++
++/* the device descriptor as the phone gave it: 32 bytes, the content's length (31, with its own three bytes) first */
++static void
++descriptor(void)
++{
++	static const uint8_t body[32] = {
++		0x1f, 0x00, 0x00, 0x1c, 0x00, 0x00, 0x01, 0x98, 0x03, 0x02, 0x00, 0x00, 0x00, 0x00, 0x20, 0x03,
++		0x00, 0x00, 0x02, 0x04, 0x00, 0x5e, 0x04, 0x01, 0x0c, 0x04, 0x00, 0x81, 0x00, 0x00, 0x00, 0x00,
++	};
++	struct spihid_descriptor d = { .vendor = 0x1234 };
++	uint8_t bad[32];
++
++	CHECK(!spihid_descriptor(body, 26, &d) && d.vendor == 0x1234, "too short to be one: nothing changed");
++	memcpy(bad, body, sizeof(bad));
++	bad[3] = 0x10;
++	CHECK(!spihid_descriptor(bad, sizeof(bad), &d) && d.vendor == 0x1234, "one that says it is shorter than its fields");
++	CHECK(spihid_descriptor(body, sizeof(body), &d), "the phone's");
++	CHECK(d.length == 28 && d.version == 0x0100, "28 bytes, version 1.0: %u, %#x", d.length, d.version);
++	CHECK(d.report_descriptor_length == 920 && d.report_descriptor_register == 2, "the report descriptor: %u at %#x",
++	    d.report_descriptor_length, d.report_descriptor_register);
++	CHECK(d.input_register == 0 && d.max_input == 8192 && d.max_input <= SPIHID_MAX_BODY, "inputs: at %#x, %u bytes at most",
++	    d.input_register, d.max_input);
++	CHECK(d.output_register == 3 && d.max_output == 512 && d.command_register == 4, "outputs: at %#x, %u bytes; commands at %#x",
++	    d.output_register, d.max_output, d.command_register);
++	CHECK(d.vendor == 0x045e && d.product == 0x0c01 && d.device_version == 4, "whose: %04x:%04x version %u", d.vendor, d.product,
++	    d.device_version);
++}
++
++/* a finger of each panel, down and lifted; bit 15 of a coordinate is not part of it */
++static void
++touches(void)
++{
++	static const uint8_t left_down[8] = { 0x08, 0x00, 0x40, 0x01, 0x34, 0x12, 0xff, 0x7f };
++	static const uint8_t left_up[8] = { 0x08, 0x00, 0x40, 0x00, 0x34, 0x12, 0xff, 0x7f };
++	static const uint8_t right_down[8] = { 0x08, 0x00, 0x42, 0x01, 0x18, 0xbb, 0x88, 0x7d };
++	static const uint8_t right_up[8] = { 0x08, 0x00, 0x42, 0xfe, 0x00, 0x00, 0x00, 0x00 };
++	static const uint8_t other[8] = { 0x08, 0x00, 0x41, 0x01, 0x34, 0x12, 0xff, 0x7f };
++	struct spihid_touch touch = { .panel = 9 };
++
++	CHECK(spihid_touch(left_down, 8, &touch) && touch.panel == 0 && touch.down && touch.x == 0x1234 && touch.y == 0x7fff,
++	    "the left panel's finger down: %u %d %u,%u", touch.panel, touch.down, touch.x, touch.y);
++	CHECK(spihid_touch(left_up, 8, &touch) && touch.panel == 0 && !touch.down, "and lifted");
++	CHECK(spihid_touch(right_down, 8, &touch) && touch.panel == 1 && touch.down && touch.x == 15128 && touch.y == 32136,
++	    "the right panel's finger down: %u %d %u,%u", touch.panel, touch.down, touch.x, touch.y);
++	CHECK(spihid_touch(right_up, 8, &touch) && touch.panel == 1 && !touch.down, "and lifted: only bit 0 is the tip");
++	touch.panel = 9;
++	CHECK(!spihid_touch(other, 8, &touch), "a report that is neither panel's");
++	CHECK(!spihid_touch(left_down, 7, &touch), "one too short");
++	CHECK(touch.panel == 9, "and what was given is left as it was");
++}
++
++/* what goes out: the read request, the request for the device descriptor, and a body padded to four bytes */
++static void
++framing(void)
++{
++	static const uint8_t descriptor_request[4] = { 0 }, five[5] = { 1, 2, 3, 4, 5 };
++	static const uint8_t expected[10] = { 0x02, 0x00, 0x00, 0x01, 0x42, 0x00, 0x00, 0x00, 0x00, 0x00 };
++	static const uint8_t padded[14] = { 0x02, 0x12, 0x34, 0x56, 0x82, 0x00, 1, 2, 3, 4, 5, 0, 0, 0 };
++	static const uint8_t request[5] = { 0x0b, 0x00, 0x10, 0x00, 0xff };
++	uint8_t out[16];
++
++	memset(out, 0xee, sizeof(out));
++	spihid_read_request(SPIHID_DEFAULT_INPUT_REGISTER, out);
++	CHECK(memcmp(out, request, sizeof(request)) == 0 && out[5] == 0xee, "a read of the input register: %02x %02x %02x %02x %02x", out[0],
++	    out[1], out[2], out[3], out[4]);
++	memset(out, 0xee, sizeof(out));
++	CHECK(spihid_output(SPIHID_DESCRIPTOR_REGISTER, descriptor_request, 4, out, sizeof(out)) == 10, "ten bytes");
++	CHECK(memcmp(out, expected, sizeof(expected)) == 0 && out[10] == 0xee, "02 00 00 01 42 00 and four zeros: %02x %02x %02x %02x "
++	    "%02x %02x", out[0], out[1], out[2], out[3], out[4], out[5]);
++	memset(out, 0xee, sizeof(out));
++	CHECK(spihid_output(0x123456, five, 5, out, sizeof(out)) == 14 && memcmp(out, padded, sizeof(padded)) == 0 && out[14] == 0xee,
++	    "five bytes padded to eight: %02x %02x", out[4], out[5]);
++	memset(out, 0xee, sizeof(out));
++	CHECK(spihid_output(0x123456, five, 5, out, 13) == 0 && out[0] == 0xee, "no room: nothing written");
++}
++
++/* a picture that does not fill the panel: the Surface Duo's 828 x 1792 at 260, 4 of 1350 x 1800, in the controller's units */
++static void
++window(void)
++{
++	CHECK(spihid_scale(6311, 6311, 26409) == 0 && spihid_scale(26409, 6311, 26409) == 65535, "the picture's two edges");
++	CHECK(spihid_scale(16360, 6311, 26409) == 32767, "its middle: %u", spihid_scale(16360, 6311, 26409));
++	CHECK(spihid_scale(0, 6311, 26409) == 0 && spihid_scale(6310, 6311, 26409) == 0, "left of it: its left edge");
++	CHECK(spihid_scale(26410, 6311, 26409) == 65535 && spihid_scale(SPIHID_COORDINATE_MAX, 6311, 26409) == 65535,
++	    "right of it: its right edge");
++	CHECK(spihid_scale(100, 73, 32695) == 54, "a row near the top: %u", spihid_scale(100, 73, 32695));
++	/* a picture that fills the panel: the whole range */
++	CHECK(spihid_scale(0, 0, SPIHID_COORDINATE_MAX) == 0 && spihid_scale(SPIHID_COORDINATE_MAX, 0, SPIHID_COORDINATE_MAX) == 65535 &&
++	    spihid_scale(100, 0, SPIHID_COORDINATE_MAX) == 200, "the whole panel: %u", spihid_scale(100, 0, SPIHID_COORDINATE_MAX));
++}
++
++int
++main(int argc, char **argv)
++{
++	static const struct { const char *name; void (*run)(void); } scenarios[] = {
++		{ "headers", headers }, { "descriptor", descriptor }, { "touches", touches }, { "framing", framing },
++		{ "window", window },
++	};
++
++	if (argc < 2) {
++		for (unsigned i = 0; i < sizeof(scenarios) / sizeof(scenarios[0]); i++) {
++			printf("%s\n", scenarios[i].name);
++		}
++		return 0;
++	}
++	for (unsigned i = 0; i < sizeof(scenarios) / sizeof(scenarios[0]); i++) {
++		if (strcmp(argv[1], scenarios[i].name) == 0) {
++			scenarios[i].run();
++			fprintf(stderr, "%-20s %s\n", argv[1], failures ? "FAILED" : "ok");
++			return failures ? 1 : 0;
++		}
++	}
++	fprintf(stderr, "no scenario %s\n", argv[1]);
++	return 2;
++}

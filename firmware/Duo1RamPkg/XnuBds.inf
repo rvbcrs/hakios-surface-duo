@@ -1,0 +1,43 @@
+[Defines]
+  INF_VERSION = 0x00010005
+  BASE_NAME = IosDuoXnuStage5
+  FILE_GUID = 712ca1c8-c2d2-4dca-9903-3c1c8692c293
+  MODULE_TYPE = DXE_DRIVER
+  VERSION_STRING = 1.0
+  ENTRY_POINT = DiagnosticsInitialize
+[Sources]
+  Diagnostics.c
+  RamPayloadCore.c
+  fdt.c
+[Packages]
+  UniXNUPkg/UniXNUPkg.dec
+  MdePkg/MdePkg.dec
+  MdeModulePkg/MdeModulePkg.dec
+  ArmPkg/ArmPkg.dec
+  AndromedaPkg/AndromedaPkg.dec
+  OemPkg/OemPkg.dec
+  MsGraphicsPkg/MsGraphicsPkg.dec
+  AdvLoggerPkg/AdvLoggerPkg.dec
+  ShellPkg/ShellPkg.dec
+  SecurityPkg/SecurityPkg.dec
+[LibraryClasses]
+  HobLib
+  BaseLib
+  BaseMemoryLib
+  UefiLib
+  UefiDriverEntryPoint
+  UefiBootServicesTableLib
+  UefiRuntimeServicesTableLib
+  MemoryAllocationLib
+  PrintLib
+  ArmSmcLib
+[Protocols]
+  gUniXNULoaderProtocolGuid
+  gEfiBdsArchProtocolGuid
+  gEfiGraphicsOutputProtocolGuid
+  gEfiBlockIoProtocolGuid
+[Depex]
+  TRUE
+
+[BuildOptions]
+  *_*_*_CC_FLAGS = -DIOSDUO_XNU_STAGE5=1

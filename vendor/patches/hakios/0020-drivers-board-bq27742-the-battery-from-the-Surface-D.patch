@@ -1,0 +1,999 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: rvbcrs <11782065+rvbcrs@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 10:35:48 +0100
+Subject: [PATCH 20/48] drivers/board/bq27742: the battery from the Surface
+ Duo's two fuel gauges
+
+A TI bq27742 fuel gauge for each battery pack, each on its own I2C serial
+engine (board feature battery-bq27742, gauge { }). battery=1 reads both
+every five seconds and reports the packs as one battery: charge and
+current added, the percentage from the added charge, a charger on the USB
+port from the SMB5 charger's status. Nothing is written to a gauge or the
+charger. battery=-1 only looks at the clocks and pins.
+
+The GENI I2C helper now allows SMBus's 25 ms for a device that holds the
+clock: one of the Duo's gauges holds it 3.6 ms after its address, and the
+1 ms allowed before ended its commands.
+---
+ CHANGELOG.md                              |   9 +
+ Documentation/drivers.md                  |   1 +
+ Documentation/features.md                 |   1 +
+ MAINTAINERS                               |   5 +-
+ arch/arm64/boot/dts/README.md             |   2 +-
+ arch/arm64/boot/dts/_template/board.dts   |  18 ++
+ arch/arm64/configs/kconfig/bringup.config |   1 +
+ arch/arm64/configs/kconfig/qemu.config    |   1 +
+ drivers/board/Kconfig                     |  10 +
+ drivers/board/board.h                     |  21 ++
+ drivers/board/bq27742.c                   | 350 ++++++++++++++++++++++
+ drivers/board/bq27742_core.h              |  67 +++++
+ drivers/board/drivers.c                   |   3 +
+ drivers/board/geni_i2c.h                  |   7 +-
+ include/board/input.h                     |   1 +
+ kernel/patches/0001-build.patch           |   3 +-
+ tools/boards.py                           |  40 ++-
+ tools/bootargs.py                         |   2 +-
+ tools/logcheck.py                         |   1 +
+ workbench/bq27742_test.c                  | 101 +++++++
+ workbench/drivers_kconfig_test.c          |   1 +
+ workbench/drivers_list_test.c             |   2 +
+ workbench/run.sh                          |   2 +-
+ 23 files changed, 641 insertions(+), 8 deletions(-)
+ create mode 100644 drivers/board/bq27742.c
+ create mode 100644 drivers/board/bq27742_core.h
+ create mode 100644 workbench/bq27742_test.c
+
+diff --git a/CHANGELOG.md b/CHANGELOG.md
+index 3543e4ae..95edd675 100644
+--- a/CHANGELOG.md
++++ b/CHANGELOG.md
+@@ -24,6 +24,15 @@ tags yet, so the current work is one section.
+   `imu { }` where the chip is and how it is turned gets `sensors=1` (its identity read, nothing written) and
+   `sensors=2` (the accelerometer on at 104 Hz, the orientation followed and said, `hw.sensors.orientation` and
+   `hw.sensors.accel`); powered down at the run's end. Not run on a phone yet. ([drivers.md](Documentation/drivers.md))
++- **The battery from TI bq27742 fuel gauges, one for each pack (the Surface Duo's two).** A board lists
++  `battery-bq27742` and says in `gauge { }` which serial engines the gauges' I2C buses are, their clocks, votes and
++  pins, the gauges' address, and optionally a Qualcomm SMB5 charger's USB input block (`usb-in`). `battery=-1`
++  looks at the clocks and the pins and configures nothing; `battery=1` reads the gauges every five seconds and
++  reports the packs as one battery: charge and current added, the percentage from the added charge, whether
++  something is on the USB port from the charger's status. Nothing is written to a gauge or the charger. The I2C
++  helper now waits SMBus's 25 ms for a device that holds the clock (one of the Duo's gauges holds it 3.6 ms; the
++  1 ms allowed before ended its commands). Read on a Surface Duo: both packs, the status bar's percentage theirs
++  together. ([drivers.md](Documentation/drivers.md))
+ - **A touch screen driver for Microsoft's HID-over-SPI digitizer (the Surface Duo's).** A board lists
+   `touch-spi-hid` and says in `touch { }` which serial engine, clocks and pins; `analog-enable` is the wake pin, no
+   supply is named or switched, `votes` may be three on a SoC without the wrapper's core clocks (SM8150), and the
+diff --git a/Documentation/drivers.md b/Documentation/drivers.md
+index 77487678..48b5ccf1 100644
+--- a/Documentation/drivers.md
++++ b/Documentation/drivers.md
+@@ -76,6 +76,7 @@ global surfaces.
+ | `bsd/dev/board/bench.c` | Measurements: how fast the cores get at memory, how busy each core is. | — / `membench=`, `cpuload=` | any |
+ | `bsd/dev/board/thermal.c` | Reads TSENS; holds CPU groups and the panel back when hot. | `thermal { }` / `thermal=` | data |
+ | `bsd/dev/board/battery.c` | The battery as the UEFI's charger drivers report it to the loader. | `battery-uefi` / `battery=1` | any phone whose loader provides it |
++| `bsd/dev/board/bq27742.c` | The battery from a TI bq27742 fuel gauge for each pack, each on an I2C serial engine: read every five seconds, the packs added up as one battery; whether something is on the USB port from a Qualcomm SMB5 charger's status. Reads only. | `battery-bq27742`, `gauge { }` / `battery=-1` looks, `battery=1` | data (`gauge { }`: the engines, their clocks and pins); seen on the Surface Duo |
+ | `bsd/dev/board/cputop.c` | Which processes use the CPU (`cputop=S`). | — | any |
+ 
+ The frequency table of a group is read as Linux's `qcom-cpufreq-hw.c` reads it for the source and the multiplier, up
+diff --git a/Documentation/features.md b/Documentation/features.md
+index ccfabb75..69931b5d 100644
+--- a/Documentation/features.md
++++ b/Documentation/features.md
+@@ -35,6 +35,7 @@ the two the same. What each key means is in `arch/arm64/boot/dts/_template/soc.d
+ | `touch-ft5x06` | `pins { }` | `touch-i2c { }`: `sda`, `scl`, `interrupt`, `reset`, `address`, `contacts`, `coordinates` | `touchscreen=-1 looks; touchscreen=1` |
+ | `bluetooth-wcn6750` | `pins { }`; `clocks { }`; `rpmh { }` | `bt-wcn6750 { }`: `serial-engine`, `wrapper` | `bt=-1 looks; bt=1 identifies the controller; bt=2 is Bluetooth for Darwin` |
+ | `touch-spi-hid` | `pins { }`; `clocks { }` | `touch { }`: `serial-engine`, `clocks`, `vote-register`, `votes`, `bus-pins`, `interrupt`, `reset`, `analog-enable` | `touchscreen=-1 looks; touchscreen=1` |
++| `battery-bq27742` | `pins { }`; `clocks { }` | `gauge { }`: `serial-engines`, `clocks`, `vote-registers`, `votes`, `bus-pins`, `address` | `battery=-1 looks; battery=1` |
+ 
+ The brightness (`backlight { }`), the thermal floors (`thermal { }`), the PMIC's clock (`rtc { }`, which
+ needs `spmi { }` in the SoC file) and the partition that may be written (`storage { }`) are not
+diff --git a/MAINTAINERS b/MAINTAINERS
+index 7a923c2a..444a70ff 100644
+--- a/MAINTAINERS
++++ b/MAINTAINERS
+@@ -57,11 +57,14 @@ K:	backlight { }; backlight=
+ BATTERY
+ F:	drivers/board/battery.c
+ F:	drivers/board/battery_core.h
++F:	drivers/board/bq27742.c
++F:	drivers/board/bq27742_core.h
+ F:	drivers/board/plug_watch_core.h
+ F:	drivers/iokit/BoardBattery.cpp
+ T:	workbench/battery_driver_test.c
++T:	workbench/bq27742_test.c
+ T:	workbench/plug_watch_test.c
+-K:	battery-uefi; battery=
++K:	battery-uefi, battery-bq27742; battery=
+ 
+ BLUETOOTH
+ F:	drivers/board/bt_uart.c
+diff --git a/arch/arm64/boot/dts/README.md b/arch/arm64/boot/dts/README.md
+index 038b4a9d..4647bbcd 100644
+--- a/arch/arm64/boot/dts/README.md
++++ b/arch/arm64/boot/dts/README.md
+@@ -4,7 +4,7 @@ A device is described by data, in two files of its package:
+ 
+ | What | Where | What it says |
+ | --- | --- | --- |
+-| The **board file** | `NAME/board.dts`, with the phone's README and notes beside it | What the device has: its SoC, the drivers it may start (`features`), its panel's brightness control (`backlight { }`), thermal floors (`thermal { }`), the one partition of its storage that may be written (`storage { }`), its keys, its PMIC's clock, touch controller, flashlight, vibration motor, motion sensor, speaker amplifiers, microphones' codec, cameras, audio DSP, GPU, Wi-Fi radio and Bluetooth (`buttons { }`, `rtc { }`, `touch { }`, `touch-i2c { }`, `torch { }`, `haptic { }`, `imu { }`, `speaker { }`, `mic { }`, `camera { }` with a `sensor@N { }` table each, `adsp { }`, `gpu { }`, `wifi { }`, `bluetooth { }`, `bt-wcn6750 { }`), what Darwin's interface is told of its screen (`screen { }`), how the loader recognises it (`loader { }`), where its UEFI runs (`uefi { }`), its default boot arguments (`boot { }`). |
++| The **board file** | `NAME/board.dts`, with the phone's README and notes beside it | What the device has: its SoC, the drivers it may start (`features`), its panel's brightness control (`backlight { }`), thermal floors (`thermal { }`), the one partition of its storage that may be written (`storage { }`), its keys, its PMIC's clock, touch controller, flashlight, vibration motor, motion sensor, speaker amplifiers, microphones' codec, cameras, audio DSP, GPU, Wi-Fi radio and Bluetooth (`buttons { }`, `rtc { }`, `gauge { }` for fuel gauges on I2C, `touch { }`, `touch-i2c { }`, `torch { }`, `haptic { }`, `imu { }`, `speaker { }`, `mic { }`, `camera { }` with a `sensor@N { }` table each, `adsp { }`, `gpu { }`, `wifi { }`, `bluetooth { }`, `bt-wcn6750 { }`), what Darwin's interface is told of its screen (`screen { }`), how the loader recognises it (`loader { }`), where its UEFI runs (`uefi { }`), its default boot arguments (`boot { }`). |
+ | The **SoC file** | `NAME/soc.dtsi` | Where the blocks of its chip are: the interrupt controller and cores (`platform { }`), clock controllers (`clocks { }`), the DSI controller (`display { }`), its own pins (`pins { }`), the PMIC arbiter (`spmi { }`), its SMMU (`smmu { }`), the camera subsystem's blocks (`camera { }`), the audio subsystem's blocks on the microphones' path (`lpass { }`), the way to its other processors (`ipc { }`), RPMh (`rpmh { }`), the GPU's blocks (`adreno { }`), temperature sensors (`thermal { }`), the CPU frequency block and its groups of cores (`cpufreq { }`), its SCMI performance mailbox (`scmi-perf { }`), and an emulator's virtio transports (`virtio { }`). |
+ 
+ `arch/arm64/boot/dts/_template/board.dts` and `arch/arm64/boot/dts/_template/soc.dtsi` explain every key;
+diff --git a/arch/arm64/boot/dts/_template/board.dts b/arch/arm64/boot/dts/_template/board.dts
+index dc5effd3..3aee493a 100644
+--- a/arch/arm64/boot/dts/_template/board.dts
++++ b/arch/arm64/boot/dts/_template/board.dts
+@@ -15,6 +15,8 @@
+ 	// ddr-rpmh        memory bandwidth votes through RPMh (ddr=); needs rpmh { } in the SoC file
+ 	// battery-uefi    the battery as the firmware reports it to the loader (battery=1); needs uefi-charger in
+ 	// loader { }
++	// battery-bq27742 a TI bq27742 fuel gauge for each battery pack on an I2C serial engine, read only (battery=1);
++	// needs gauge { }, and pins { } and clocks { } in the SoC file
+ 	// buttons-pmic    power and volume keys on the PMIC through the SPMI arbiter (buttons=1); needs buttons { },
+ 	// and spmi { } in the SoC file
+ 	// adsp            the audio DSP: sound, and the battery manager behind it (adsp=1); needs adsp { }
+@@ -116,6 +118,22 @@
+ 		//                              // at in the controller's range; coordinates is then where it ends
+ 	// };
+ 
++	// The battery packs' fuel gauges, for the feature "battery-bq27742": a pack's values one after another, one
++	// or two packs. Each gauge's I2C bus is a serial engine; its clocks and votes as touch { } has them (the two bus
++	// clocks and the engine's own: three), its pins the bus's pinctrl node's.
++	// gauge {
++		// serial-engines = <0x00884000 0x00c80000>;    // the gauges' buses' reg
++		// clocks = <0x17004 0x17008 0x17274  0x1e004 0x1e008 0x1e144>;    // halt_reg of each bus's three
++		// vote-registers = <0x5200c 0x52014>;          // their enable_reg
++		// votes = <6 7 11  2 1 4>;                     // their enable_mask, as bit numbers
++		// bus-pins = <114 115  55 56>;                 // SDA, SCL of each
++		// address = <0x55>;                            // the gauges' I2C address
++		// usb-in = <0x213>;                            // optional: a Qualcomm SMB5 charger's USB input block (the
++		//                                              // node with "usbin-plugin"), SPMI slave << 8 | the high byte
++		//                                              // of its registers; without it a charger is taken from
++		//                                              // charge going into the battery
++	// };
++
+ 	// A touch controller on I2C, for the feature "touch-ft5x06": a FocalTech chip of the FT5x06 register family
+ 	// (FT5x06, FT5x46, FT6x36 ...; a "focaltech,..." node under an i2c@ bus of the device tree) on two
+ 	// of the SoC's pins, driven by hand. One with its own flash: no firmware is uploaded. Try touchscreen=-1 first.
+diff --git a/arch/arm64/configs/kconfig/bringup.config b/arch/arm64/configs/kconfig/bringup.config
+index 0b888a52..42326644 100644
+--- a/arch/arm64/configs/kconfig/bringup.config
++++ b/arch/arm64/configs/kconfig/bringup.config
+@@ -5,6 +5,7 @@
+ # CONFIG_TOUCH_FTS is not set
+ # CONFIG_TOUCH_FT5X06 is not set
+ # CONFIG_TOUCH_SPI_HID is not set
++# CONFIG_BATTERY_BQ27742 is not set
+ # CONFIG_ADRENO_A6XX is not set
+ # CONFIG_WIFI_WCN6750 is not set
+ # CONFIG_AUDIO_DSP is not set
+diff --git a/arch/arm64/configs/kconfig/qemu.config b/arch/arm64/configs/kconfig/qemu.config
+index 3dbf14ff..f4f6cc8b 100644
+--- a/arch/arm64/configs/kconfig/qemu.config
++++ b/arch/arm64/configs/kconfig/qemu.config
+@@ -11,6 +11,7 @@
+ # CONFIG_TOUCH_FTS is not set
+ # CONFIG_TOUCH_FT5X06 is not set
+ # CONFIG_TOUCH_SPI_HID is not set
++# CONFIG_BATTERY_BQ27742 is not set
+ # CONFIG_ADRENO_A6XX is not set
+ # CONFIG_WIFI_WCN6750 is not set
+ # CONFIG_AUDIO_DSP is not set
+diff --git a/drivers/board/Kconfig b/drivers/board/Kconfig
+index cdd1daa3..e4c2c21e 100644
+--- a/drivers/board/Kconfig
++++ b/drivers/board/Kconfig
+@@ -121,6 +121,16 @@ config BATTERY_FROM_LOADER
+ 	  What Qualcomm's UEFI reports of the battery, read by the loader and given to Darwin's power source
+ 	  (board/battery.c, battery=1). Any phone whose UEFI has those protocols.
+ 
++config BATTERY_BQ27742
++	bool "The battery from TI bq27742 fuel gauges on I2C serial engines (Surface Duo)"
++	default y
++	select QCOM_GENI
++	select QCOM_TLMM
++	help
++	  A fuel gauge for each battery pack, read every five seconds and given to Darwin's power source as one
++	  battery (board/bq27742.c, the board's "battery-bq27742" and gauge { }, battery=1). Nothing is written to
++	  the gauges; the charger stays the firmware's.
++
+ config QCOM_THERMAL
+ 	bool "Temperatures (TSENS) and holding the processors and the panel back when hot"
+ 	default y
+diff --git a/drivers/board/board.h b/drivers/board/board.h
+index 7c6f5c91..d0f5bb37 100644
+--- a/drivers/board/board.h
++++ b/drivers/board/board.h
+@@ -69,6 +69,8 @@ enum {
+ 	                                         * as redwood has it (board/bt_wcn6750.c, board/bt_host.c) */
+ 	HAKIOS_HAS_TOUCH_SPI_HID   = 1u << 23,  /* Microsoft's HID-over-SPI digitizer of the Surface Duo, wired as touch { }
+ 	                                         * says; no supply switched, the interrupt pin read as a level (board/spihid.c) */
++	HAKIOS_HAS_BATTERY_BQ27742 = 1u << 24,  /* a TI bq27742 fuel gauge for each battery pack, each on an I2C serial engine
++	                                         * as gauge { } says; read only (board/bq27742.c) */
+ 	HAKIOS_HAS_CPUFREQ_SCMI = 1u << 16,     /* CPU performance queries via SCMI */
+ };
+ 
+@@ -287,6 +289,25 @@ struct hakios_board {
+ 		                                 * max_x, max_y where it ends (a picture that does not fill the panel) */
+ 	} touch;
+ 
++	/*
++	 * The battery packs' fuel gauges (board: gauge { }): for each pack the I2C serial engine its gauge is on, that
++	 * engine's clocks and votes as touch { } has them (a wrapper with no core clocks: three votes), and the bus's
++	 * two pins. For the feature "battery-bq27742" (board/bq27742.c).
++	 */
++	struct {
++		uint8_t packs;                  /* how many of bus[] are there: 1 or 2 */
++		uint8_t address;                /* the gauges' 7-bit I2C address (the bq27742's is 0x55) */
++		uint16_t usb_in;                /* the charger's USB input block, SPMI slave << 8 | the high byte of its
++		                                 * registers; 0: not said, a charger is then taken from the current */
++		struct {
++			uint32_t serial_engine;         /* the I2C engine's registers */
++			uint32_t m_ahb_clock, s_ahb_clock, se_clock;    /* offsets in the clock controller */
++			uint32_t vote_register;
++			uint8_t vote[3];                /* its bits for: the two bus clocks, the engine */
++			uint8_t sda, scl;               /* the bus's two pins of the SoC */
++		} bus[2];
++	} gauge;
++
+ 	/*
+ 	 * A touch controller on I2C (board: touch-i2c { }): two of the SoC's pins for its bus, driven by hand, its
+ 	 * address there, its interrupt and reset, its supplies and what its reports can say. For the feature
+diff --git a/drivers/board/bq27742.c b/drivers/board/bq27742.c
+new file mode 100644
+index 00000000..5fc99875
+--- /dev/null
++++ b/drivers/board/bq27742.c
+@@ -0,0 +1,350 @@
++/*
++ * The battery of a phone whose packs each have a fuel gauge of their own: TI's bq27742-G1, on an I2C serial engine
++ * (feature battery-bq27742; the Surface Duo has two packs, a gauge at 0x55 on each of two buses).
++ *
++ * Only with battery=1 on a board that lists "battery-bq27742"; which serial engines, clocks and pins is the board
++ * file's gauge { }. battery=-1 looks: the clocks' and pins' state as the firmware left them, in the log, and
++ * nothing configured or sent.
++ *
++ * The gauges are read, every five seconds, and nothing is written to them: no control command, no data flash.
++ * A gauge holds the bus's clock low for a while after its address: 3.6 ms on the Surface Duo's pack 0, 0.2 ms on
++ * its pack 1 (20.12, physical), which board/geni_i2c.h waits for.
++ * The charger is not this driver's and stays as the firmware left it. What is read (the bq27541's standard
++ * commands, which the bq27742 has: Linux's bq27xxx_battery.c, bq27742_regs) goes to bsd/dev/board/battery.c
++ * (hakios_battery_report()) as one battery: the packs' remaining and full charge added, the charge in percent
++ * from those sums, their currents added, the higher of their temperatures, the mean of their voltages.
++ *
++ * Whether something is on the USB port is read from the charger's USB input block on the PMIC (gauge { } usb-in:
++ * a Qualcomm SMB5 charger's "usbin-plugin" status, as the phone's tree names it), read and nothing else: charging
++ * while charge goes into the battery (more than BQ_CHARGING_MA), full while every gauge says so, and not charging on
++ * a port that gives less than the phone draws. Without usb-in a port is taken from charge going in.
++ *
++ * What the driver changes and does not put back: each engine's clock votes stay cast, its two pins are made the
++ * engine's where the firmware did not leave them so (function 1, 2 mA, pulled up), the engine set up for I2C.
++ * ponytail: no putting away at the run's end. A run that ends in the middle of a read leaves the engine with a
++ * command running; the next start cancels it before its first read.
++ */
++#include <kern/clock.h>
++#include <kern/thread.h>
++#include <libkern/libkern.h>
++#include <mach/mach_types.h>
++#include <pexpert/pexpert.h>
++#include <sys/board/input.h>
++#include <sys/systm.h>
++
++#include "kernel.h"
++#include "board.h"
++#include "mmio.h"
++#include "time.h"
++#include "log.h"
++#define printf hakios_say
++
++static vm_offset_t tlmm, gcc;
++
++#define TLMM_PHYS               (hakios_board()->pins.tlmm)     /* the SoC file's pins { } */
++#define HAKIOS_TLMM             tlmm
++#include "tlmm.h"
++#define PIN_FUNCTION_I2C        1       /* the serial engine's function on its pins ("qup1", "qup17") */
++
++#define GCC_PHYS                (hakios_board()->clocks.gcc)    /* the SoC file's clocks { } */
++#define GCC_SIZE                0x100000UL
++#define CLOCK_OFF               (1u << 31)
++#define SE_DFSR                 0x18    /* from the engine's clock: bit 0, the engine chooses among preset rates itself */
++#define SE_PERF_CFG(l)          (0x20 + 4 * (l))
++#define I2C_SOURCE_HZ           19200000        /* the crystal, undivided: what Linux's i2c-qcom-geni.c asks for */
++#define I2C_BUS_HZ              100000          /* (slow: the pins' own pull may be all that pulls the lines up) */
++
++#include "qcom_cc.h"
++#include "geni_i2c.h"
++#include "spmi.h"
++#include "bq27742_core.h"
++
++#define USBIN_INT_RT_STS        0x10    /* of the SMB5's USB input block */
++#define USBIN_PLUGIN            (1u << 4)       /* its "usbin-plugin": something on the port gives power */
++
++#define WIRED                   (&hakios_board()->gauge)
++#define PACKS                   2
++#define POLL_MS                 5000
++
++/* the bq27541's standard commands, two bytes each, least significant first */
++#define BQ_TEMPERATURE          0x06    /* 0.1 K */
++#define BQ_VOLTAGE              0x08    /* mV */
++#define BQ_FLAGS                0x0a
++#define BQ_REMAINING            0x10    /* mAh */
++#define BQ_FULL                 0x12    /* mAh */
++#define BQ_CURRENT              0x14    /* mA, signed: less than 0 out of the battery */
++#define BQ_CYCLES               0x2a
++#define BQ_PERCENT              0x2c
++#define BQ_DESIGN               0x3c    /* mAh */
++
++struct pack {
++	struct hakios_geni_i2c i2c;
++	char name[16];
++	bool ready;
++};
++
++static struct pack pack[PACKS];
++static struct bq27742_reading reading[PACKS];
++static struct hakios_cc gcc_cc = { .name = "gcc" };
++static struct hakios_spmi arb;
++static uint32_t usb_channel;
++static bool usb_known;          /* the charger's USB input block is there to ask */
++
++/* the channel of the USB input block: the first, unless a later one is this system's (as board/rtc.c chooses) */
++static void
++usb_find(void)
++{
++	const uint16_t id = WIRED->usb_in;
++
++	if (id == 0 || !hakios_spmi_map(&arb)) {
++		return;
++	}
++	for (uint32_t n = 0; n < arb.channels; n++) {
++		if (SPMI_ID_OF(hakios_spmi_channel_map(&arb, n)) == id && (!usb_known || hakios_spmi_channel_owner(&arb, n) == arb.system)) {
++			usb_known = true;
++			usb_channel = n;
++		}
++	}
++	printf("bq27742: the charger's USB input (slave %u, registers %#x): %s\n", id >> 8, (id & 0xff) << 8,
++	    usb_known ? "asked whether something is on the port" : "no channel of the PMIC arbiter is it");
++}
++
++/* 1 something on the port, 0 nothing, -1 not known */
++static int
++usb_present(void)
++{
++	uint8_t status;
++	const char *problem;
++
++	if (!usb_known) {
++		return -1;
++	}
++	hakios_spmi_lock();
++	problem = hakios_spmi_read(hakios_spmi_observer(&arb, usb_channel), USBIN_INT_RT_STS, &status, 1);
++	hakios_spmi_unlock();
++	return problem != NULL ? -1 : (status & USBIN_PLUGIN) != 0;
++}
++
++/* the engine's clocks voted for, and which of its clock's preset rates is the crystal's */
++static bool
++clocks_on(unsigned n)
++{
++	const __typeof__(WIRED->bus[0]) *bus = &WIRED->bus[n];
++	const uint32_t votes = 1u << bus->vote[0] | 1u << bus->vote[1] | 1u << bus->vote[2];
++	const vm_offset_t clock = gcc + bus->se_clock;
++	unsigned level;
++
++	if (!(rd(clock + SE_DFSR) & 1)) {
++		printf("bq27742: %s: the engine's clock does not choose among preset rates (%#x): not set up by this driver\n",
++		    pack[n].name, rd(clock + SE_DFSR));
++		return false;
++	}
++	/* (the crystal, undivided, no M/N: source 0, divider 0 or 1, mode 0) */
++	for (level = 0; level < 8; level++) {
++		uint32_t cfg = rd(clock + SE_PERF_CFG(level));
++
++		if ((cfg >> 8 & 7) == 0 && (cfg & 0x1f) <= 1 && (cfg >> 12 & 3) == 0) {
++			break;
++		}
++	}
++	if (level == 8) {
++		printf("bq27742: %s: none of the engine's clock's preset rates is the crystal's 19.2 MHz\n", pack[n].name);
++		return false;
++	}
++	pack[n].i2c.source_hz = I2C_SOURCE_HZ;
++	pack[n].i2c.clock_select = level;
++	gcc_cc.base = gcc;
++	(void)hakios_cc_votes_on(NULL, &gcc_cc, bus->vote_register, votes, "qup");
++	for (int i = 0; i < 1000; i++) {
++		if (hakios_cc_cbcr_ready(rd(gcc + bus->m_ahb_clock)) && hakios_cc_cbcr_ready(rd(gcc + bus->s_ahb_clock)) &&
++		    !(rd(clock) & CLOCK_OFF)) {
++			return true;
++		}
++		sleep_us(10);
++	}
++	printf("bq27742: %s: clocks stay off: %#x %#x %#x (votes %#x)\n", pack[n].name, rd(gcc + bus->m_ahb_clock),
++	    rd(gcc + bus->s_ahb_clock), rd(clock), rd(gcc + bus->vote_register));
++	return false;
++}
++
++static bool
++bring_up(unsigned n)
++{
++	const __typeof__(WIRED->bus[0]) *bus = &WIRED->bus[n];
++	struct pack *p = &pack[n];
++	const char *wrong;
++
++	snprintf(p->name, sizeof(p->name), "pack %u", n);
++	p->i2c.se.name = p->name;
++	if (!clocks_on(n)) {
++		return false;
++	}
++	p->i2c.se.base = ml_io_map((vm_offset_t)bus->serial_engine, GENI_SE_SIZE);
++	if (p->i2c.se.base == 0) {
++		printf("bq27742: %s: the engine at %#x cannot be mapped\n", p->name, bus->serial_engine);
++		return false;
++	}
++	if (hakios_geni_se_rd(&p->i2c.se, GENI_SE_STATUS) & 1) {
++		/* (a run before this one that ended in the middle of a read: this file's head) */
++		printf("bq27742: %s: the engine runs a command already: cancelled\n", p->name);
++		(void)hakios_geni_se_cancel(&p->i2c.se);
++	}
++	printf("bq27742: %s: engine at %#x, pins %u and %u were %#x %#x, the lines %u %u\n", p->name, bus->serial_engine,
++	    bus->sda, bus->scl, rd(GPIO_CFG(bus->sda)), rd(GPIO_CFG(bus->scl)), gpio_get(bus->sda), gpio_get(bus->scl));
++	/*
++	 * The Surface Duo's firmware leaves both buses' pins the engine's and pulled up (0x7), and a pin found so is
++	 * left so: pack 0's bus did not move without the pull (20.12, physical: every command ran out of time).
++	 */
++	for (unsigned i = 0; i < 2; i++) {
++		const unsigned pin = i ? bus->scl : bus->sda;
++
++		if ((rd(GPIO_CFG(pin)) >> 2 & 0xf) != PIN_FUNCTION_I2C) {
++			gpio_configure(pin, PIN_FUNCTION_I2C, PULL_UP, 2, false);
++		}
++	}
++	wrong = hakios_geni_i2c_setup(&p->i2c, I2C_BUS_HZ);
++	if (wrong != NULL) {
++		printf("bq27742: %s: %s\n", p->name, wrong);
++		return false;
++	}
++	return true;
++}
++
++/* the two bytes at `at' of what was read from `from' on, least significant first */
++#define WORD(bytes, from, at)   ((bytes)[(at) - (from)] | (bytes)[(at) - (from) + 1] << 8)
++
++/*
++ * Everything of one gauge, in three reads of commands that follow one another: the gauge holds the clock for
++ * milliseconds after its address (this file's head: 3.6 ms seen), once a read. False when a read failed.
++ */
++static bool
++read_pack(struct pack *p, struct bq27742_reading *r)
++{
++	uint8_t state[BQ_CURRENT + 2 - BQ_TEMPERATURE], life[BQ_PERCENT + 2 - BQ_CYCLES], design[2];
++
++	if (hakios_geni_i2c_read_reg(&p->i2c, WIRED->address, BQ_TEMPERATURE, state, sizeof(state)) != NULL ||
++	    hakios_geni_i2c_read_reg(&p->i2c, WIRED->address, BQ_CYCLES, life, sizeof(life)) != NULL ||
++	    hakios_geni_i2c_read_reg(&p->i2c, WIRED->address, BQ_DESIGN, design, sizeof(design)) != NULL) {
++		return false;
++	}
++	r->decikelvin = WORD(state, BQ_TEMPERATURE, BQ_TEMPERATURE);
++	r->mv = WORD(state, BQ_TEMPERATURE, BQ_VOLTAGE);
++	r->flags = WORD(state, BQ_TEMPERATURE, BQ_FLAGS);
++	r->remaining_mah = WORD(state, BQ_TEMPERATURE, BQ_REMAINING);
++	r->full_mah = WORD(state, BQ_TEMPERATURE, BQ_FULL);
++	r->ma = (int16_t)WORD(state, BQ_TEMPERATURE, BQ_CURRENT);
++	r->cycles = WORD(life, BQ_CYCLES, BQ_CYCLES);
++	r->percent = WORD(life, BQ_CYCLES, BQ_PERCENT);
++	r->design_mah = WORD(design, BQ_DESIGN, BQ_DESIGN);
++	return true;
++}
++
++/* the packs that answered, as one battery (bq27742_core.h) */
++static void
++report(unsigned answered)
++{
++	struct hakios_battery_state b;
++
++	bq27742_combine(reading, WIRED->packs, answered, usb_present(), &b);
++	hakios_battery_report(&b);
++}
++
++static void
++look(void)
++{
++	for (unsigned n = 0; n < WIRED->packs; n++) {
++		const __typeof__(WIRED->bus[0]) *bus = &WIRED->bus[n];
++
++		printf("bq27742: as found (battery=-1: looking only): pack %u: engine %#x, votes %#x, clocks %#x %#x %#x, dfs %#x; "
++		    "pins %u %#x, %u %#x\n", n, bus->serial_engine, rd(gcc + bus->vote_register), rd(gcc + bus->m_ahb_clock),
++		    rd(gcc + bus->s_ahb_clock), rd(gcc + bus->se_clock), rd(gcc + bus->se_clock + SE_DFSR), bus->sda,
++		    rd(GPIO_CFG(bus->sda)), bus->scl, rd(GPIO_CFG(bus->scl)));
++	}
++}
++
++static int32_t asked;
++
++static void
++bq27742_thread(__unused void *parameter, __unused wait_result_t result)
++{
++	unsigned ready = 0, failures = 0;
++
++	tlmm = ml_io_map(TLMM_PHYS, TLMM_SIZE);
++	gcc = ml_io_map(GCC_PHYS, GCC_SIZE);
++	if (!tlmm || !gcc) {
++		printf("bq27742: the pins or the clock controller cannot be mapped\n");
++		thread_terminate(current_thread());
++		return;
++	}
++	if (asked < 0) {
++		look();
++		thread_terminate(current_thread());
++		return;
++	}
++	usb_find();
++	for (unsigned n = 0; n < WIRED->packs; n++) {
++		pack[n].ready = bring_up(n);
++		ready += pack[n].ready;
++	}
++	if (ready == 0) {
++		printf("bq27742: battery unavailable: no gauge's bus could be set up\n");
++		thread_terminate(current_thread());
++		return;
++	}
++	for (unsigned tick = 0;; tick++) {
++		unsigned answered = 0;
++
++		for (unsigned n = 0; n < WIRED->packs; n++) {
++			if (pack[n].ready && read_pack(&pack[n], &reading[n])) {
++				answered |= 1u << n;
++			}
++		}
++		if (answered != 0) {
++			report(answered);
++		}
++		failures += answered != (1u << WIRED->packs) - 1;
++		/* said at the first reading, then once a minute */
++		if (tick % (60000 / POLL_MS) == 0) {
++			for (unsigned n = 0; n < WIRED->packs; n++) {
++				const struct bq27742_reading *r = &reading[n];
++
++				if (answered & 1u << n) {
++					printf("bq27742: %s: %d%%, %d of %d mAh (designed %d), %d mV, %d mA, %d.%d C, %d cycles, flags %#x\n",
++					    pack[n].name, r->percent, r->remaining_mah, r->full_mah, r->design_mah, r->mv, r->ma,
++					    (r->decikelvin - 2731) / 10, (r->decikelvin - 2731) % 10, r->cycles, r->flags);
++				} else {
++					printf("bq27742: %s: no reading\n", pack[n].name);
++				}
++			}
++			if (tick == 0 && answered != 0) {
++				printf("bq27742: battery ready: %u of %u gauges answer, read every %u s\n",
++				    (answered & 1) + (answered >> 1 & 1), WIRED->packs, POLL_MS / 1000);
++			}
++			if (tick != 0) {
++				printf("bq27742: on the USB port %d (-1: not known), %u readings not whole\n", usb_present(), failures);
++			}
++		}
++		sleep_ms(POLL_MS);
++	}
++}
++
++void
++hakios_bq27742_init(void)
++{
++	thread_t thread;
++
++	/* (called only on a board that lists "battery-bq27742": bsd/dev/board/drivers.c) */
++	if (!PE_parse_boot_argn("battery", &asked, sizeof(asked)) || asked == 0) {
++		return;
++	}
++	if (hakios_board()->pins.tlmm == 0 || hakios_board()->clocks.gcc == 0 || WIRED->packs == 0 || WIRED->packs > PACKS) {
++		printf("bq27742: disabled: the SoC file does not say where the pins and the clock controller are (pins { }, "
++		    "clocks { }), or the board file has no gauge { }\n");
++		return;
++	}
++	if (kernel_thread_start(bq27742_thread, NULL, &thread) == KERN_SUCCESS) {
++		thread_deallocate(thread);
++	} else {
++		printf("bq27742: cannot start the battery's thread\n");
++	}
++}
+diff --git a/drivers/board/bq27742_core.h b/drivers/board/bq27742_core.h
+new file mode 100644
+index 00000000..18d264c1
+--- /dev/null
++++ b/drivers/board/bq27742_core.h
+@@ -0,0 +1,67 @@
++/*
++ * What bq27742.c reads of a pack's fuel gauge, and several packs' readings as one battery. Nothing of the kernel
++ * is in it but struct hakios_battery_state (sys/board/input.h, included first), so workbench/bq27742_test.c runs
++ * it on the host.
++ */
++#ifndef HAKIOS_BQ27742_CORE_H
++#define HAKIOS_BQ27742_CORE_H
++
++#define BQ_FLAGS_FULL           (1u << 9)       /* of the gauge's Flags(): FC, full charge detected */
++#define BQ_CHARGING_MA          20              /* more than this into the battery: it is charging */
++
++struct bq27742_reading {
++	int decikelvin, mv, flags, remaining_mah, full_mah, ma, cycles, percent, design_mah;
++};
++
++/*
++ * The packs of `answered' (bit n: pack n; at least one) as one battery: their remaining and full charge added, the
++ * charge in percent from those sums, their currents added, the higher of their temperatures, the mean of their
++ * voltages. `usb': 1 something on the USB port, 0 nothing, -1 not known (then: charge going in is a port).
++ */
++static inline void
++bq27742_combine(const struct bq27742_reading *pack, unsigned packs, unsigned answered, int usb, struct hakios_battery_state *b)
++{
++	int remaining = 0, full = 0, design = 0, ma = 0, mv = 0, percent = 0, hottest = 0, cycles = 0, count = 0;
++	bool is_full = true;
++
++	for (unsigned n = 0; n < packs; n++) {
++		const struct bq27742_reading *p = &pack[n];
++
++		if (!(answered & 1u << n)) {
++			continue;
++		}
++		remaining += p->remaining_mah;
++		full += p->full_mah;
++		design += p->design_mah;
++		ma += p->ma;
++		mv += p->mv;
++		percent += p->percent;
++		hottest = p->decikelvin > hottest ? p->decikelvin : hottest;
++		cycles = p->cycles > cycles ? p->cycles : cycles;
++		is_full = is_full && (p->flags & BQ_FLAGS_FULL);
++		count++;
++	}
++	memset(b, 0, sizeof(*b));
++	b->size = sizeof(*b);
++	/* (a gauge that has not learnt its pack's full charge: the mean of what the gauges say in percent) */
++	b->percent_hundredths = full > 0 ? (int32_t)((int64_t)remaining * 10000 / full) : percent * 100 / count;
++	if (b->percent_hundredths > 10000) {
++		b->percent_hundredths = 10000;
++	}
++	b->voltage_uv = mv / count * 1000;
++	b->current_ua = ma * 1000;
++	b->temperature_hundredths = hottest * 10 - 27315;
++	b->present = 1;
++	b->external = usb >= 0 ? usb : ma > BQ_CHARGING_MA;
++	/* POWER_SUPPLY_STATUS_DISCHARGING, _CHARGING, _FULL, _NOT_CHARGING */
++	b->status = !b->external ? 2 : ma > BQ_CHARGING_MA ? 1 : is_full ? 4 : 3;
++	/* (all the packs' or none: a sum of some is no battery's charge) */
++	if (count == (int)packs) {
++		b->charge_uah = remaining * 1000;
++		b->full_uah = full * 1000;
++		b->design_uah = design * 1000;
++	}
++	b->cycles = cycles;
++}
++
++#endif
+diff --git a/drivers/board/drivers.c b/drivers/board/drivers.c
+index 5a219b5a..6f7ecc23 100644
+--- a/drivers/board/drivers.c
++++ b/drivers/board/drivers.c
+@@ -111,6 +111,9 @@ hakios_drivers_init(void)
+ 	if (CONFIG_BATTERY_FROM_LOADER) {
+ 		hakios_battery_init();  /* boot-arg battery=1: the charger's state, from the loader */
+ 	}
++	if (CONFIG_BATTERY_BQ27742 && hakios_board_has(HAKIOS_HAS_BATTERY_BQ27742)) {
++		hakios_bq27742_init();  /* boot-arg battery=1: the packs' fuel gauges, read */
++	}
+ 	if (CONFIG_QCOM_UFS) {
+ 		hakios_ufs_init();  /* the phone's storage, read only */
+ 	}
+diff --git a/drivers/board/geni_i2c.h b/drivers/board/geni_i2c.h
+index f3a6c07b..73b816e8 100644
+--- a/drivers/board/geni_i2c.h
++++ b/drivers/board/geni_i2c.h
+@@ -140,8 +140,11 @@ hakios_geni_i2c_one(struct hakios_geni_i2c *i2c, const struct hakios_geni_i2c_ms
+ {
+ 	const struct hakios_geni_se *se = &i2c->se;
+ 	uint32_t param = (uint32_t)(m->addr & 0x7f) << 9 | (last ? 0 : GENI_I2C_STOP_STRETCH);
+-	/* nine clocks a byte, twice over, and a millisecond besides */
+-	uint32_t us = (uint32_t)(((uint64_t)m->length + 1) * 9 * 2000000 / i2c->timing->bus_hz) + 1000;
++	/*
++	 * nine clocks a byte, twice over, and as long as a device may hold the clock low besides: SMBus's 25 ms (a
++	 * bq27742 fuel gauge held it 3.6 ms after its address, Surface Duo, 20.12; a millisecond was too little)
++	 */
++	uint32_t us = (uint32_t)(((uint64_t)m->length + 1) * 9 * 2000000 / i2c->timing->bus_hz) + 25000;
+ 	uint32_t put = 0, got = 0, waited = 0;
+ 	const char *wrong;
+ 	bool over = false;              /* the command ended: nothing to cancel */
+diff --git a/include/board/input.h b/include/board/input.h
+index d62748b8..a0b8d0be 100644
+--- a/include/board/input.h
++++ b/include/board/input.h
+@@ -109,6 +109,7 @@ struct hakios_battery_state {
+ 	int32_t minutes_to_empty, minutes_to_full;
+ };
+ void hakios_battery_report(const struct hakios_battery_state *state);
++void hakios_bq27742_init(void);         /* battery=1: the packs' bq27742 fuel gauges, read (feature battery-bq27742) */
+ void hakios_net_init(void);            /* en0, if there is something to carry its frames: sys/board/net.h */
+ void hakios_cpufreq_init(void);        /* boot-arg cpufreq=1: the phone's processor at full speed */
+ void hakios_ddr_init(bool with_cpufreq); /* boot-arg ddr=: the memory's bandwidth, asked of RPMh (bsd/dev/board/ddr.c) */
+diff --git a/kernel/patches/0001-build.patch b/kernel/patches/0001-build.patch
+index db988e22..3fac9edc 100644
+--- a/kernel/patches/0001-build.patch
++++ b/kernel/patches/0001-build.patch
+@@ -82,7 +82,7 @@ diff --git a/bsd/conf/Makefile.arm64 b/bsd/conf/Makefile.arm64
+ diff --git a/bsd/conf/files b/bsd/conf/files
+ --- a/bsd/conf/files
+ +++ b/bsd/conf/files
+-@@ -108,6 +108,63 @@ bsd/dev/munge.c 			optional config_requires_u32_munging
++@@ -108,6 +108,64 @@ bsd/dev/munge.c 			optional config_requires_u32_munging
+  bsd/dev/unix_startup.c			standard
+  
+  bsd/dev/monotonic.c         optional config_cpu_counters
+@@ -106,6 +106,7 @@ diff --git a/bsd/conf/files b/bsd/conf/files
+ +bsd/dev/board/rtc.c	standard
+ +bsd/dev/board/reboot_reason.c	standard
+ +bsd/dev/board/battery.c	standard
+++bsd/dev/board/bq27742.c	standard
+ +bsd/dev/board/ufs.c	standard
+ +bsd/dev/board/ufshc.c	standard
+ +bsd/dev/board/net.c	standard
+diff --git a/tools/boards.py b/tools/boards.py
+index 2e77a1f4..472bd269 100755
+--- a/tools/boards.py
++++ b/tools/boards.py
+@@ -141,6 +141,9 @@ BOARD_SCHEMA = {
+                'f0_calibration': (int, True)},
+     'imu': {'sda': (int, True), 'scl': (int, True), 'interrupt': (int, True), 'address': (int, True),
+             'full_scale': (int, True), 'mount': ([str], True)},
++    # a fuel gauge for each battery pack, each on an I2C serial engine (board/bq27742.c): a pack's values one after another
++    'gauge': {'serial_engines': ([int], True), 'clocks': ([int], True), 'vote_registers': ([int], True),
++              'votes': ([int], True), 'bus_pins': ([int], True), 'address': (int, True), 'usb_in': (int, False)},
+     'touch': {'serial_engine': (int, True), 'clocks': ([int], True), 'vote_register': (int, True), 'votes': ([int], True),
+               'bus_pins': ([int], True),
+               'interrupt': (int, True), 'reset': (int, True), 'io_supply': (str, False), 'analog_supply': (str, False),
+@@ -196,6 +199,7 @@ FEATURE_NEEDS = {'bluetooth-wcn-uart': ('pins', 'clocks', 'rpmh', 'spmi'), 'virt
+                  'touch-goodix': ('pins', 'clocks', 'rpmh'), 'touch-ft3658u': ('pins', 'clocks', 'rpmh'),
+                  'touch-ft5x06': ('pins',),      # (and rpmh, if its touch_i2c names a supply: feature_needs())
+                  'touch-spi-hid': ('pins', 'clocks'),    # (no rpmh: board/spihid.c switches no supply)
++                 'battery-bq27742': ('pins', 'clocks'),
+                  'speaker-aw88261': ('pins', 'clocks', 'rpmh', 'smmu'), 'haptic-aw86927': ('pins',),
+                  'imu-lsm6dso': ('pins',), 'imu-bmi160': ('pins',),
+                  'adsp': ('rpmh', 'ipc'), 'wifi-wcn6750': ('rpmh', 'pins', 'spmi', 'ipc', 'smmu'), 'mic-wcd938x': ('pins', 'lpass'),
+@@ -211,6 +215,7 @@ FEATURE_BOOTARGS = {
+     'cpufreq-epss': 'cpufreq=1',
+     'ddr-rpmh': 'ddr=1 looks; ddr=2 with cpufreq=1 votes',
+     'battery-uefi': 'battery=1',
++    'battery-bq27742': 'battery=-1 looks; battery=1',
+     'buttons-pmic': 'buttons=1',
+     'adsp': 'adsp=1',
+     'display-scan': 'fb_scan=1, the default',
+@@ -237,7 +242,8 @@ PART_DRIVERS = ('bluetooth', 'touch', 'speaker', 'haptic', 'imu', 'torch', 'came
+ FEATURE_NEEDS_OF_BOARD = {'bluetooth-wcn-uart': 'bluetooth', 'gpu-a660': 'gpu', 'adsp': 'adsp', 'buttons-pmic': 'buttons', 'torch-pm8350c': 'torch',
+                           'haptic-aw86927': 'haptic', 'speaker-aw88261': 'speaker', 'mic-wcd938x': 'mic', 'touch-goodix': 'touch',
+                           'touch-ft3658u': 'touch', 'touch-ft5x06': 'touch_i2c', 'camera-sm7325': 'camera', 'imu-lsm6dso': 'imu',
+-                          'imu-bmi160': 'imu', 'bluetooth-wcn6750': 'bt_wcn6750', 'touch-spi-hid': 'touch'}
++                          'imu-bmi160': 'imu', 'bluetooth-wcn6750': 'bt_wcn6750', 'touch-spi-hid': 'touch',
++                          'battery-bq27742': 'gauge'}
+ # ... and what a controller's driver uses of [touch] beyond what every one needs (touch-spi-hid's analog_enable is its
+ # wake pin; it switches no supply, so it needs none named)
+ TOUCH_NEEDS = {'touch-goodix': ('io_supply', 'analog_enable', 'vendor_pins', 'coordinates'),
+@@ -794,6 +800,26 @@ def load(problems=None):
+                              'on a SoC without the two core clocks)')
+             if touch['serial_engine'] == 0 or touch['serial_engine'] & 0xfff:
+                 problems.add(f'{rel} [touch]', 'serial_engine is where the engine\'s registers are: a page\'s address, not 0')
++        gauge = data.get('gauge')
++        if gauge is not None:
++            packs = len(gauge['serial_engines'])
++            if packs not in (1, 2) or any(engine == 0 or engine & 0xfff for engine in gauge['serial_engines']) or \
++                    len(set(gauge['serial_engines'])) != packs:
++                problems.add(f'{rel} [gauge]', 'serial_engines are where the packs\' I2C engines\' registers are: one or two '
++                             'different pages\' addresses, not 0')
++            elif len(gauge['clocks']) != 3 * packs or any(not 0 < offset <= 0x100000 - 0xc0 for offset in gauge['clocks']) or \
++                    len(gauge['vote_registers']) != packs or \
++                    any(not 0 < offset < 0x100000 or offset & 3 for offset in gauge['vote_registers']) or \
++                    len(gauge['votes']) != 3 * packs or any(not 0 <= bit <= 31 for bit in gauge['votes']):
++                problems.add(f'{rel} [gauge]', 'for each pack: clocks are three offsets in the clock controller (the two bus '
++                             'clocks, the engine\'s own), vote_registers one, votes three of its bits, 0 to 31')
++            elif len(gauge['bus_pins']) != 2 * packs or len(set(gauge['bus_pins'])) != 2 * packs or \
++                    any(not 0 <= pin <= 255 for pin in gauge['bus_pins']) or not 0x08 <= gauge['address'] <= 0x77:
++                problems.add(f'{rel} [gauge]', 'bus_pins are each pack\'s SDA and SCL, different pins of the SoC, 0 to 255; '
++                             'address is the gauges\' 7-bit I2C address, 0x08 to 0x77 (the bq27742\'s: 0x55)')
++            elif not 0 <= gauge.get('usb_in', 0) <= 0xfff:
++                problems.add(f'{rel} [gauge]', 'usb_in is the charger\'s USB input block: SPMI slave << 8 | the high byte of '
++                             'its registers')
+         wired = data.get('touch_i2c')
+         if wired is not None:
+             wires = [wired[key] for key in ('sda', 'scl', 'interrupt', 'reset')] + \
+@@ -1184,6 +1210,18 @@ def table_text(socs, boards):
+                   if 'coordinates_min' in touch else []),
+                 '\t\t},',
+             ]
++        gauge = board.get('gauge')
++        if gauge:
++            buses = ', '.join(
++                f'{{ .serial_engine = {engine:#010x}, .m_ahb_clock = {gauge["clocks"][3 * i]:#x}, '
++                f'.s_ahb_clock = {gauge["clocks"][3 * i + 1]:#x}, .se_clock = {gauge["clocks"][3 * i + 2]:#x}, '
++                f'.vote_register = {gauge["vote_registers"][i]:#x}, '
++                f'.vote = {{ {", ".join(str(bit) for bit in gauge["votes"][3 * i:3 * i + 3])} }}, '
++                f'.sda = {gauge["bus_pins"][2 * i]}, .scl = {gauge["bus_pins"][2 * i + 1]} }}'
++                for i, engine in enumerate(gauge['serial_engines']))
++            out.append(f'\t\t.gauge = {{ .packs = {len(gauge["serial_engines"])}, .address = {gauge["address"]:#x}, '
++                       f'.usb_in = {gauge.get("usb_in", 0):#x}, '
++                       f'.bus = {{ {buses} }} }},')
+         wired = board.get('touch_i2c')
+         if wired:
+             supplies = ''.join(f' .{key} = {c_string(wired[key])},' for key in ('io_supply', 'analog_supply') if key in wired)
+diff --git a/tools/bootargs.py b/tools/bootargs.py
+index 70caab68..2c73e3d7 100755
+--- a/tools/bootargs.py
++++ b/tools/bootargs.py
+@@ -134,7 +134,7 @@ AREAS = [
+                                      B + 'buttons', B + 'virtio_input', B + 'imu', B + 'ssc', B + 'fastrpc', B + 'hid',
+                                      'iokit/Kernel/MiniIOHIDResource')),
+     ('Power, CPU and temperature', (B + 'cpufreq', B + 'scmi_perf', B + 'ddr', B + 'bench', B + 'thermal', B + 'cputop',
+-                                    B + 'battery', B + 'rtc', 'iokit/Kernel/BoardBattery', 'osfmk/arm64/cpu_idle', 'osfmk/arm64/psci_smp',
++                                    B + 'battery', B + 'bq27742', B + 'rtc', 'iokit/Kernel/BoardBattery', 'osfmk/arm64/cpu_idle', 'osfmk/arm64/psci_smp',
+                                     'iokit/Kernel/GenericARMPE', 'iokit/Kernel/IOPMrootDomain')),
+     ('Sound, camera, haptics, flashlight', (B + 'adsp', B + 'audio', B + 'sound', B + 'speaker', B + 'guard', B + 'mic',
+                                             B + 'virtio_sound', B + 'camera', B + 'haptic', B + 'torch')),
+diff --git a/tools/logcheck.py b/tools/logcheck.py
+index ba4e921b..49fb5e0a 100755
+--- a/tools/logcheck.py
++++ b/tools/logcheck.py
+@@ -59,6 +59,7 @@ PARTS = [
+     ('Temperature', 'thermal', [r'trip \d'], [r'does not hold', r'answered before (is|are) silent']),
+     ('Brightness', 'backlight', [r'brightness'], [r'reports an error', r'switched off: no more']),
+     ('Battery', 'battery', [r'%'], [r'failed']),
++    ('Battery (bq27742 gauges)', 'bq27742', [r'battery ready'], [r'battery unavailable', r'no reading']),
+ ]
+ PANIC = re.compile(r'panic\(cpu \d+ caller|^panic:|Kernel panic|Debugger called: <panic>')
+ 
+diff --git a/workbench/bq27742_test.c b/workbench/bq27742_test.c
+new file mode 100644
+index 00000000..43eb99ba
+--- /dev/null
++++ b/workbench/bq27742_test.c
+@@ -0,0 +1,101 @@
++/*
++ * Several packs' fuel gauge readings as one battery (drivers/board/bq27742_core.h): the Surface Duo's two packs as
++ * its gauges gave them (20.12, physical), a pack that did not answer, and what the USB port makes of the status.
++ *
++ *   bq27742_test SCENARIO
++ */
++#include "fakekernel.h"
++
++#define KERNEL 1
++#include "sys/board/input.h"
++#include "board/bq27742_core.h"
++
++static int failures;
++#define CHECK(cond, ...) do { if (!(cond)) { failures++; fprintf(stderr, "FAIL %s:%d: %s: ", __FILE__, __LINE__, #cond); \
++	fprintf(stderr, __VA_ARGS__); fprintf(stderr, "\n"); } } while (0)
++
++/* the large pack full, the small one at 68 % and taking 47 mA */
++static const struct bq27742_reading duo[2] = {
++	{ .decikelvin = 2976, .mv = 4274, .flags = 0x200, .remaining_mah = 2631, .full_mah = 2648, .ma = 0, .cycles = 134,
++	  .percent = 100, .design_mah = 2707 },
++	{ .decikelvin = 3077, .mv = 3989, .flags = 0x8, .remaining_mah = 541, .full_mah = 804, .ma = 47, .cycles = 152,
++	  .percent = 68, .design_mah = 755 },
++};
++
++static void
++two_packs(void)
++{
++	struct hakios_battery_state b;
++
++	bq27742_combine(duo, 2, 3, 1, &b);
++	CHECK(b.size == sizeof(b) && b.present == 1, "a battery");
++	CHECK(b.percent_hundredths == 9188, "3172 of 3452 mAh, not the gauges' 100 and 68: %d", b.percent_hundredths);
++	CHECK(b.charge_uah == 3172000 && b.full_uah == 3452000 && b.design_uah == 3462000, "the charges added: %d %d %d",
++	    b.charge_uah, b.full_uah, b.design_uah);
++	CHECK(b.current_ua == 47000 && b.voltage_uv == 4131000, "currents added, the voltages' mean: %d %d", b.current_ua, b.voltage_uv);
++	CHECK(b.temperature_hundredths == 3455 && b.cycles == 152, "the warmer pack, the older one: %d %d", b.temperature_hundredths, b.cycles);
++	CHECK(b.external == 1 && b.status == 1, "on a port and taking charge: charging (%d)", b.status);
++}
++
++static void
++one_pack(void)
++{
++	struct hakios_battery_state b;
++
++	bq27742_combine(duo, 2, 2, 1, &b);
++	CHECK(b.percent_hundredths == 6728, "the pack that answered: %d", b.percent_hundredths);
++	CHECK(b.charge_uah == 0 && b.full_uah == 0 && b.design_uah == 0, "a sum of some packs is no battery's charge");
++	CHECK(b.voltage_uv == 3989000 && b.current_ua == 47000, "its voltage and current");
++}
++
++static void
++status(void)
++{
++	struct bq27742_reading packs[2] = { duo[0], duo[1] };
++	struct hakios_battery_state b;
++
++	bq27742_combine(packs, 2, 3, 0, &b);
++	CHECK(b.external == 0 && b.status == 2, "nothing on the port: discharging (%d)", b.status);
++	bq27742_combine(packs, 2, 3, -1, &b);
++	CHECK(b.external == 1 && b.status == 1, "the port not known: charge going in is one (%d)", b.status);
++	packs[1].ma = -154;
++	bq27742_combine(packs, 2, 3, -1, &b);
++	CHECK(b.external == 0 && b.status == 2, "... and charge going out is none (%d)", b.status);
++	bq27742_combine(packs, 2, 3, 1, &b);
++	CHECK(b.status == 3, "a port that gives less than the phone draws: not charging (%d)", b.status);
++	packs[1].ma = 0;
++	packs[1].flags = 0x200;
++	bq27742_combine(packs, 2, 3, 1, &b);
++	CHECK(b.status == 4, "every gauge says full: full (%d)", b.status);
++	packs[0].full_mah = packs[1].full_mah = 0;
++	bq27742_combine(packs, 2, 3, 1, &b);
++	CHECK(b.percent_hundredths == 8400, "no full charge learnt: the mean of the gauges' percent (%d)", b.percent_hundredths);
++	packs[0].full_mah = 100;
++	packs[0].remaining_mah = 120;
++	bq27742_combine(packs, 2, 1, 1, &b);
++	CHECK(b.percent_hundredths == 10000, "never more than full (%d)", b.percent_hundredths);
++}
++
++int
++main(int argc, char **argv)
++{
++	static const struct { const char *name; void (*run)(void); } scenarios[] = {
++		{ "two_packs", two_packs }, { "one_pack", one_pack }, { "status", status },
++	};
++
++	if (argc < 2) {
++		for (unsigned i = 0; i < sizeof(scenarios) / sizeof(scenarios[0]); i++) {
++			printf("%s\n", scenarios[i].name);
++		}
++		return 0;
++	}
++	for (unsigned i = 0; i < sizeof(scenarios) / sizeof(scenarios[0]); i++) {
++		if (strcmp(argv[1], scenarios[i].name) == 0) {
++			scenarios[i].run();
++			fprintf(stderr, "%-20s %s\n", argv[1], failures ? "FAILED" : "ok");
++			return failures ? 1 : 0;
++		}
++	}
++	fprintf(stderr, "no scenario %s\n", argv[1]);
++	return 2;
++}
+diff --git a/workbench/drivers_kconfig_test.c b/workbench/drivers_kconfig_test.c
+index 3b3909b3..7b586ca3 100644
+--- a/workbench/drivers_kconfig_test.c
++++ b/workbench/drivers_kconfig_test.c
+@@ -19,6 +19,7 @@ STARTS(hakios_bt_wcn6750_init) STARTS(hakios_hid_init)
+ STARTS(hakios_scmi_perf_init)
+ STARTS(hakios_input_init) STARTS(hakios_cpufreq_init) STARTS(hakios_virtio_input_init) STARTS(hakios_fts_init)
+ STARTS(hakios_ft5x06_init) STARTS(hakios_spihid_init)
++STARTS(hakios_bq27742_init) STARTS(hakios_reboot_reason_init)
+ STARTS(hakios_goodix_init) STARTS(hakios_prof_start) STARTS(hakios_buttons_init) STARTS(hakios_rtc_init) STARTS(hakios_battery_init)
+ STARTS(hakios_ufs_init) STARTS(hakios_net_init) STARTS(hakios_adreno_init) STARTS(hakios_backlight_init)
+ STARTS(hakios_thermal_init) STARTS(hakios_wifi_init) STARTS(hakios_adsp_init) STARTS(hakios_mpss_init) STARTS(hakios_audio_init)
+diff --git a/workbench/drivers_list_test.c b/workbench/drivers_list_test.c
+index 651f177b..e754f43e 100644
+--- a/workbench/drivers_list_test.c
++++ b/workbench/drivers_list_test.c
+@@ -19,6 +19,7 @@ STARTS(hakios_bt_wcn6750_init) STARTS(hakios_hid_init)
+ STARTS(hakios_scmi_perf_init)
+ STARTS(hakios_input_init) STARTS(hakios_cpufreq_init) STARTS(hakios_virtio_input_init) STARTS(hakios_fts_init)
+ STARTS(hakios_ft5x06_init) STARTS(hakios_spihid_init)
++STARTS(hakios_bq27742_init) STARTS(hakios_reboot_reason_init)
+ STARTS(hakios_goodix_init) STARTS(hakios_prof_start) STARTS(hakios_buttons_init) STARTS(hakios_rtc_init) STARTS(hakios_battery_init)
+ STARTS(hakios_ufs_init) STARTS(hakios_net_init) STARTS(hakios_adreno_init) STARTS(hakios_backlight_init)
+ STARTS(hakios_thermal_init) STARTS(hakios_wifi_init) STARTS(hakios_adsp_init) STARTS(hakios_mpss_init) STARTS(hakios_audio_init)
+@@ -78,6 +79,7 @@ all_once(const char *touch)
+ 	CHECK(times("hakios_goodix_init ") == (strcmp(touch, "hakios_goodix_init ") == 0), "the Goodix driver: %s", started);
+ 	CHECK(times("hakios_ft5x06_init ") == (strcmp(touch, "hakios_ft5x06_init ") == 0), "the FT5x06 family's driver: %s", started);
+ 	CHECK(times("hakios_spihid_init ") == 0, "the HID-over-SPI driver, which no test phone lists: %s", started);
++	CHECK(times("hakios_bq27742_init ") == 0, "the fuel gauges' driver, which no test phone lists: %s", started);
+ 	/* what the order is for */
+ 	before("hakios_input_init ", "hakios_virtio_input_init ");    /* the queue before whoever feeds it */
+ 	before("hakios_input_init ", "hakios_buttons_init ");
+diff --git a/workbench/run.sh b/workbench/run.sh
+index c8f39533..ce2e8502 100755
+--- a/workbench/run.sh
++++ b/workbench/run.sh
+@@ -144,7 +144,7 @@ scenarios() {
+ 		timeout 120 $runner "$binary" "$scenario" || failed=1
+ 	done
+ }
+-for test in bt_uart_test bt_hci_test bt_qca_test bt_queue_test bt_host_test bt_wcn6750_test loader_test loader_window_test loader_download_test loader_dsu_test loader_log_partition_test loader_own_partition_test board_test drivers_list_test touch_goodix_wiring_test touch_fts_wiring_test touch_fts_read_test touch_goodix_poll_test touch_reports_test touch_fts_reports_test touch_fts_thread_test touch_ft5x06_test touch_spihid_test geni_se_test geni_i2c_test geni_uart_test geni_spi_test spmi_test cmd_db_test rpmh_test tlmm_test tlmm_tiles_test qcom_cc_test qcom_pll_test qcom_vreg_test qcom_icc_test i2c_gpio_test smem_test glink_queue_test qrtr_frame_test mdt_test ipc_test backlight_driver_test thermal_driver_test cpufreq_driver_test ddr_driver_test buttons_driver_test rtc_driver_test torch_driver_test battery_driver_test plug_watch_test haptic_driver_test imu_driver_test adreno_driver_test cell_driver_test mpss_driver_test nas_test loc_xtra_test speaker_driver_test scmi_perf_test audio_device_test station_test apple80211_test lx_test camera_wiring_test camera_driver_test sound_driver_test wifi_driver_test mic_driver_test adsp_driver_test sparse_driver_test ufs_driver_test ufs_whitelist_test ufs_native_read_test input_queue_test guard_test gic_v3_irq_test psci_smp_test a64emu_test user_exception_trace_test memory_floor_test sandbox_blastdoor_test drivers_kconfig_test orientation_test sensor_axes_test sensors_test lsm6dso_test bmi160_test example_led_test; do
++for test in bt_uart_test bt_hci_test bt_qca_test bt_queue_test bt_host_test bt_wcn6750_test loader_test loader_window_test loader_download_test loader_dsu_test loader_log_partition_test loader_own_partition_test board_test drivers_list_test touch_goodix_wiring_test touch_fts_wiring_test touch_fts_read_test touch_goodix_poll_test touch_reports_test touch_fts_reports_test touch_fts_thread_test touch_ft5x06_test touch_spihid_test geni_se_test geni_i2c_test bq27742_test geni_uart_test geni_spi_test spmi_test cmd_db_test rpmh_test tlmm_test tlmm_tiles_test qcom_cc_test qcom_pll_test qcom_vreg_test qcom_icc_test i2c_gpio_test smem_test glink_queue_test qrtr_frame_test mdt_test ipc_test backlight_driver_test thermal_driver_test cpufreq_driver_test ddr_driver_test buttons_driver_test rtc_driver_test torch_driver_test battery_driver_test plug_watch_test haptic_driver_test imu_driver_test adreno_driver_test cell_driver_test mpss_driver_test nas_test loc_xtra_test speaker_driver_test scmi_perf_test audio_device_test station_test apple80211_test lx_test camera_wiring_test camera_driver_test sound_driver_test wifi_driver_test mic_driver_test adsp_driver_test sparse_driver_test ufs_driver_test ufs_whitelist_test ufs_native_read_test input_queue_test guard_test gic_v3_irq_test psci_smp_test a64emu_test user_exception_trace_test memory_floor_test sandbox_blastdoor_test drivers_kconfig_test orientation_test sensor_axes_test sensors_test lsm6dso_test bmi160_test example_led_test; do
+ 	source=$HERE/$test.c
+ 	[ -f "$source" ] || source=$EXAMPLES/$test.c
+ 	echo "== $test (host${SANITIZE[0]:+, sanitizers})"

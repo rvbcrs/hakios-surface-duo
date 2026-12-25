@@ -1,0 +1,46 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: rvbcrs <11782065+rvbcrs@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 16:57:02 +0100
+Subject: [PATCH 35/48] inject_sb: the iPhone Duo's own status bar on the cover
+ display as well
+
+Its provider for the cover display, AxisAlignableSplitV68Cover, is taken for a screen as wide as the
+cover display's points times a fixed 3. A screen at 2 pixels a point never matched, and iOS drew an
+iPhone's bar along the top. The width is given at this screen's scale; its cutout is in points and
+fits as it is.
+
+Seen on the Surface Duo folded back, iOS 27.2 for the iPhone Duo (24B91020).
+---
+ userland/userland/src/inject_sb.c | 12 ++++++++++++
+ 1 file changed, 12 insertions(+)
+
+diff --git a/userland/userland/src/inject_sb.c b/userland/userland/src/inject_sb.c
+index 23aa8a9d..98b77e64 100644
+--- a/userland/userland/src/inject_sb.c
++++ b/userland/userland/src/inject_sb.c
+@@ -1977,6 +1977,14 @@ main_screen_scale(void)
+ static double duo_width_2007(__unused id self, __unused SEL selector) { return 2007 * main_screen_scale() / 3; }
+ static double duo_width_2853(__unused id self, __unused SEL selector) { return 2853 * main_screen_scale() / 3; }
+ static double duo_reference_scale(__unused id self, __unused SEL selector) { return main_screen_scale(); }
++/* The cover display's is its width in points (SpringBoardServices' SBSCurrentCoverDisplaySize()) times a fixed 3. Its
++ * notchSize is in points, and it has no referenceScreenScale: the rest fits at any scale. */
++static double (*original_cover_width)(id self, SEL selector);
++static double
++duo_width_cover(id self, SEL selector)
++{
++	return original_cover_width(self, selector) * main_screen_scale() / 3;
++}
+ static CGSize
+ duo_notch(__unused id self, __unused SEL selector)
+ {
+@@ -2011,6 +2019,10 @@ duo_status_bar(void)
+ 			say("hakios: the status bar: %s given this screen's width, scale and cutout\n", fits[i].name);
+ 		}
+ 	}
++	if (replace_method_of_kind('+', "STUIStatusBarVisualProvider_AxisAlignableSplitV68Cover", "nativeDisplayWidth",
++	    0x224801a3cUL, (IMP)duo_width_cover, (IMP *)&original_cover_width)) {
++		say("hakios: the status bar: the cover display's given this screen's scale\n");
++	}
+ }
+ 
+ static void

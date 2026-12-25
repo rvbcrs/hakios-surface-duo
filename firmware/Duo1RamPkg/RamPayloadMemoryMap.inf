@@ -1,0 +1,22 @@
+[Defines]
+  INF_VERSION = 0x00010019
+  BASE_NAME = Duo1RamPayloadMemoryMap
+  FILE_GUID = 2b4ec56f-a132-462a-a3f0-c718178f4147
+  MODULE_TYPE = BASE
+  LIBRARY_CLASS = PlatformMemoryMapLib
+[Sources]
+  RamPayloadNativeMap.c
+  RamPayloadSec.c
+  RamPayloadCore.c
+  fdt.c
+[Packages]
+  MdePkg/MdePkg.dec
+  ArmPkg/ArmPkg.dec
+  AndromedaPkg/AndromedaPkg.dec
+[LibraryClasses]
+  ArmLib
+  BaseLib
+  BaseMemoryLib
+  CacheMaintenanceLib
+  HobLib
+  TimerLib

@@ -1,0 +1,174 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: rvbcrs <11782065+rvbcrs@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 00:11:46 +0100
+Subject: [PATCH 13/48] arm64e.x1: the iPhone Duo's iOS 27.2 binaries run, are
+ stripped and imaged
+
+Every Mach-O of iOS 27.2 24B91020 (iPhone19,4) has CPU subtype 12 (arm64e.x1).
+ml_grade_binary grades it 7, after arm64e; pacstrip takes it (in a fat file the
+arm64e slice first, as the kernel); mkimage26 sends it through pacstrip. Tests
+for both.
+---
+ arch/arm64/tools/pacstrip.c           | 12 +++++++---
+ darwin/tools/mkimage26.py             |  7 ++++--
+ kernel/patches/0006-bsd-process.patch |  8 ++++++-
+ workbench/darwin_tools_test.py        | 34 ++++++++++++++++++++-------
+ 4 files changed, 47 insertions(+), 14 deletions(-)
+
+diff --git a/arch/arm64/tools/pacstrip.c b/arch/arm64/tools/pacstrip.c
+index 19991a27..85534fba 100644
+--- a/arch/arm64/tools/pacstrip.c
++++ b/arch/arm64/tools/pacstrip.c
+@@ -65,6 +65,7 @@
+ #define LC_SEGMENT_64            0x19u
+ #define CPU_TYPE_ARM64           0x0100000c
+ #define CPU_SUBTYPE_ARM64E       2
++#define CPU_SUBTYPE_ARM64E_X1    12      /* arm64e for ARMv9 cores (the iPhone Duo's iOS 27.2) */
+ #define CPU_SUBTYPE_MASK         0xff000000u
+ #define VM_PROT_EXECUTE          4u
+ 
+@@ -1058,7 +1059,10 @@ do_macho(int census, const char *in, const char *out)
+ 		for (uint32_t a = 0; a < n && 8 + (uint64_t)(a + 1) * esz <= fsize; a++) {
+ 			const uint8_t *e = f + 8 + a * esz;
+ 
+-			if (be32(e) == CPU_TYPE_ARM64 && (be32(e + 4) & ~CPU_SUBTYPE_MASK) == CPU_SUBTYPE_ARM64E) {
++			uint32_t sub = be32(e + 4) & ~CPU_SUBTYPE_MASK;
++
++			/* the slice the kernel runs: arm64e before arm64e.x1 (kern_machdep.c ml_grade_binary) */
++			if (be32(e) == CPU_TYPE_ARM64 && (sub == CPU_SUBTYPE_ARM64E || (sub == CPU_SUBTYPE_ARM64E_X1 && !ssize))) {
+ 				if (magic == FAT_MAGIC) {
+ 					soff = be32(e + 8);
+ 					ssize = be32(e + 12);
+@@ -1066,7 +1070,8 @@ do_macho(int census, const char *in, const char *out)
+ 					soff = (uint64_t)be32(e + 8) << 32 | be32(e + 12);
+ 					ssize = (uint64_t)be32(e + 16) << 32 | be32(e + 20);
+ 				}
+-				break;
++				if (sub == CPU_SUBTYPE_ARM64E)
++					break;
+ 			}
+ 		}
+ 		if (!ssize) {
+@@ -1078,7 +1083,8 @@ do_macho(int census, const char *in, const char *out)
+ 	}
+ 	if (soff + ssize > fsize || ssize < 32 || rd32(f + soff) != MH_MAGIC_64 ||
+ 	    rd32(f + soff + 4) != CPU_TYPE_ARM64 ||
+-	    (rd32(f + soff + 8) & ~CPU_SUBTYPE_MASK) != CPU_SUBTYPE_ARM64E) {
++	    ((rd32(f + soff + 8) & ~CPU_SUBTYPE_MASK) != CPU_SUBTYPE_ARM64E &&
++	    (rd32(f + soff + 8) & ~CPU_SUBTYPE_MASK) != CPU_SUBTYPE_ARM64E_X1)) {
+ 		fprintf(stderr, "%s: not an arm64e Mach-O (slice)\n", in);
+ 		return 1;
+ 	}
+diff --git a/darwin/tools/mkimage26.py b/darwin/tools/mkimage26.py
+index c8025ea4..2b27e01a 100644
+--- a/darwin/tools/mkimage26.py
++++ b/darwin/tools/mkimage26.py
+@@ -205,6 +205,9 @@ def trim_loctable(src, dst):
+ PRUNE = False
+ 
+ 
++ARM64E_SUBTYPES = (2, 12)     # arm64e, and arm64e.x1 (ARMv9 cores: the iPhone Duo's iOS 27.2)
++
++
+ def is_arm64e_macho(path):
+     try:
+         with open(path, 'rb') as f:
+@@ -216,7 +219,7 @@ def is_arm64e_macho(path):
+     magic = struct.unpack_from('<I', head)[0]
+     if magic == 0xfeedfacf:
+         cputype, subtype = struct.unpack_from('<ii', head, 4)
+-        return cputype == 0x0100000c and (subtype & 0xff) == 2
++        return cputype == 0x0100000c and (subtype & 0xff) in ARM64E_SUBTYPES
+     if struct.unpack_from('>I', head)[0] in (0xcafebabe, 0xcafebabf):
+         count = struct.unpack_from('>I', head, 4)[0]
+         big = struct.unpack_from('>I', head)[0] == 0xcafebabf
+@@ -224,7 +227,7 @@ def is_arm64e_macho(path):
+         # (as many entries as were read: a Java class file has this magic too, with its version where the count is)
+         for i in range(min(count, 16, (len(head) - 8) // size)):
+             cputype, subtype = struct.unpack_from('>ii', head, 8 + i * size)
+-            if cputype == 0x0100000c and (subtype & 0xff) == 2:
++            if cputype == 0x0100000c and (subtype & 0xff) in ARM64E_SUBTYPES:
+                 return True
+     return False
+ 
+diff --git a/kernel/patches/0006-bsd-process.patch b/kernel/patches/0006-bsd-process.patch
+index a8e1ba4a..8665eb51 100644
+--- a/kernel/patches/0006-bsd-process.patch
++++ b/kernel/patches/0006-bsd-process.patch
+@@ -1,7 +1,7 @@
+ diff --git a/bsd/dev/arm/kern_machdep.c b/bsd/dev/arm/kern_machdep.c
+ --- a/bsd/dev/arm/kern_machdep.c
+ +++ b/bsd/dev/arm/kern_machdep.c
+-@@ -91,6 +91,16 @@ ml_grade_binary(cpu_type_t exectype, cpu_subtype_t execsubtype, cpu_subtype_t ex
++@@ -91,6 +91,22 @@ ml_grade_binary(cpu_type_t exectype, cpu_subtype_t execsubtype, cpu_subtype_t ex
+  				return 10;
+  			case CPU_SUBTYPE_ARM64_ALL:
+  				return 9;
+@@ -14,6 +14,12 @@ diff --git a/bsd/dev/arm/kern_machdep.c b/bsd/dev/arm/kern_machdep.c
+ +			 */
+ +			case CPU_SUBTYPE_ARM64E:
+ +				return 8;
+++			/*
+++			 * hakios: arm64e.x1 (12), the iPhone Duo's iOS 27.2: arm64e for ARMv9 cores. pacstrip
+++			 * and a64emu.c take its PAuth_LR, CPA and CSSC instructions as well. After arm64e.
+++			 */
+++			case 12:
+++				return 7;
+ +#endif
+  			}
+  			break;
+diff --git a/workbench/darwin_tools_test.py b/workbench/darwin_tools_test.py
+index 991819e0..41398416 100644
+--- a/workbench/darwin_tools_test.py
++++ b/workbench/darwin_tools_test.py
+@@ -76,6 +76,8 @@ class Arm64e(unittest.TestCase):
+         self.assertTrue(mkimage26.is_arm64e_macho(self.dir / 'e'))
+         self.assertFalse(mkimage26.is_arm64e_macho(self.dir / 'plain'))
+         self.assertTrue(mkimage26.is_arm64e_macho(self.dir / 'e-with-caps'))
++        thin((0x0100000c, 0x8000000c), self.dir / 'x1')     # arm64e.x1: the iPhone Duo's iOS 27.2
++        self.assertTrue(mkimage26.is_arm64e_macho(self.dir / 'x1'))
+ 
+     def test_a_fat_file_is_arm64e_when_one_of_its_slices_is(self):
+         fat([ARM64, ARM64E], self.dir / 'both')
+@@ -140,17 +142,33 @@ class Pacstrip(unittest.TestCase):
+             for name in ('mkimage26', 'fips26'):
+                 self.assertEqual(load(name).PACSTRIP, '/elsewhere/pacstrip', name)
+ 
++    def build(self, d):
++        exe = Path(d) / 'pacstrip'
++        flags = []
++        for prefix in ('/opt/homebrew/opt/openssl@3', '/usr/local/opt/openssl@3'):
++            if os.path.isdir(prefix):
++                flags = [f'-I{prefix}/include', f'-L{prefix}/lib']
++        if subprocess.run(['cc', '-O2', *flags, '-o', exe, ROOT / 'arch/arm64/tools/pacstrip.c', '-lcrypto'],
++                          capture_output=True).returncode:
++            self.skipTest('pacstrip does not build here (cc, libcrypto)')
++        return exe
++
++    def test_the_slice_the_kernel_runs(self):
++        """arm64e.x1 alone is taken; beside arm64e, arm64e is (kern_machdep.c grades it higher)"""
++        with tempfile.TemporaryDirectory() as d:
++            exe = self.build(d)
++            header = lambda sub: struct.pack('<IIIIIIII', 0xfeedfacf, 0x0100000c, sub, 6, 0, 0, 0, 0).ljust(0x1000, b'\0')
++            entry = lambda sub, off: struct.pack('>IIIII', 0x0100000c, sub, off, 0x1000, 12)
++            fat = (struct.pack('>II', 0xcafebabe, 2) + entry(0x8000000c, 0x1000) + entry(0x80000002, 0x2000)).ljust(0x1000, b'\0')
++            for name, data, offset in (('x1', header(0x8000000c), '0'), ('both', fat + header(0x8000000c) + header(0x80000002), '0x2000')):
++                (Path(d) / name).write_bytes(data)
++                out = subprocess.run([exe, 'macho', Path(d) / name, Path(d) / 'out'], capture_output=True, text=True).stdout
++                self.assertIn(f'arm64e slice at file offset {offset},', out, name)
++
+     def test_pauth_lr_words(self):
+         """ARMv9.5 PAuth_LR, as clang -march=armv9.5-a+pauth-lr assembles it (the iPhone Duo's cache)"""
+         with tempfile.TemporaryDirectory() as d:
+-            exe = Path(d) / 'pacstrip'
+-            flags = []
+-            for prefix in ('/opt/homebrew/opt/openssl@3', '/usr/local/opt/openssl@3'):
+-                if os.path.isdir(prefix):
+-                    flags = [f'-I{prefix}/include', f'-L{prefix}/lib']
+-            if subprocess.run(['cc', '-O2', *flags, '-o', exe, ROOT / 'arch/arm64/tools/pacstrip.c', '-lcrypto'],
+-                              capture_output=True).returncode:
+-                self.skipTest('pacstrip does not build here (cc, libcrypto)')
++            exe = self.build(d)
+             ret, nop = 'd65f03c0', 'd503201f'
+             words = {
+                 'dac1a3fe': nop, 'dac1a7fe': nop,   # PACIASPPC, PACIBSPPC

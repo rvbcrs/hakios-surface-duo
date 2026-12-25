@@ -1,0 +1,109 @@
+# All that is in the kit (tools/kit_release.py): its path there and, after "=", its place in this repository when that is
+# another one. A folder stands for what Git has in it. "made" is made for the release. What is not in this list does not
+# go out.
+duo = kit/duo
+requirements.txt = kit/requirements.txt
+README.md = kit/README.md
+screenshots.jpg = kit/screenshots.jpg
+start.sh = kit/start.sh
+NOTICE.md = kit/NOTICE.md
+LICENSES = kit/LICENSES
+tools/bootimage.py
+tools/duet_stage.py
+tools/duo.py
+tools/hakios-macos-env.sh
+tools/hakios_ram.py
+tools/kit_build.py
+tools/kit_device.py
+tools/kit_fd.py
+tools/kit_fill.py
+tools/kit_guide.py
+tools/kit_install.py
+tools/kit_log.py
+tools/kit_storage.py
+tools/openduet.py
+tools/prepare_gpu_firmware.py
+tools/prepare_sensor_files.py
+tools/prepare_uefi.py
+tools/ram_payload.py
+tools/trust_cache.py
+tools/twrp_zip.py
+tools/ulog_ram.py
+
+# HakiOS: what makes the system image and the start image. Its kernel, drivers and Metal driver come as programs.
+build/hakios/LICENSES
+build/hakios/NOTICE.md
+build/hakios/arch/arm64/boot
+build/hakios/arch/arm64/boot/dts/epsilon/board.dts = hakios/epsilon/board.dts
+build/hakios/arch/arm64/boot/dts/epsilon/soc.dtsi = hakios/epsilon/soc.dtsi
+build/hakios/build.config.arm64
+build/hakios/build.config.common
+build/hakios/build.config.darwin27
+build/hakios/components
+build/hakios/darwin
+build/hakios/drivers/board/board.h
+build/hakios/graphics/arcturus/LICENSE
+build/hakios/graphics/arcturus/NOTICE
+build/hakios/graphics/arcturus/runtime
+build/hakios/include
+build/hakios/tools
+build/hakios/userland
+
+# Two scripts of others: the letters and the logo of the UEFI's screen, and Android's boot image.
+build/xnu-uefi/Darwin-OpenCore/tools/mk-splashfont.py
+.cache/mu-andromeda-2601/ImageResources/mkbootimg.py
+
+# Images and programs, and what to download.
+sources.json = made
+kit/images.json = made
+kit/openduet.img = made
+kit/prestage.bin = made
+build/xnu-12377-hakios/BUILD/obj/mach.development.bcm2837 = made
+build/hackios-080/arcturus-obj/ArcturusEngine = made
+kit/prebuilt/pacstrip = made
+kit/prebuilt/unzbm = made
+kit/prebuilt/var-apfs.tmpl = made
+kit/prebuilt/obj/HakiosAudio = made
+kit/prebuilt/obj/apfsrw_test = made
+kit/prebuilt/obj/blue_test = made
+kit/prebuilt/obj/child = made
+kit/prebuilt/obj/cpu_test = made
+kit/prebuilt/obj/devname_test = made
+kit/prebuilt/obj/hakios-tweaktest.dylib = made
+kit/prebuilt/obj/init = made
+kit/prebuilt/obj/libhakios-app.dylib = made
+kit/prebuilt/obj/libhakios-backlight.dylib = made
+kit/prebuilt/obj/libhakios-bluetool.dylib = made
+kit/prebuilt/obj/libhakios-brightness.dylib = made
+kit/prebuilt/obj/libhakios-camapp.dylib = made
+kit/prebuilt/obj/libhakios-capture.dylib = made
+kit/prebuilt/obj/libhakios-console.dylib = made
+kit/prebuilt/obj/libhakios-fairplay.dylib = made
+kit/prebuilt/obj/libhakios-gnss.dylib = made
+kit/prebuilt/obj/libhakios-island.dylib = made
+kit/prebuilt/obj/libhakios-kc.dylib = made
+kit/prebuilt/obj/libhakios-layers.dylib = made
+kit/prebuilt/obj/libhakios-locationd.dylib = made
+kit/prebuilt/obj/libhakios-mad.dylib = made
+kit/prebuilt/obj/libhakios-mescal.dylib = made
+kit/prebuilt/obj/libhakios-poster.dylib = made
+kit/prebuilt/obj/libhakios-sb.dylib = made
+kit/prebuilt/obj/libhakios-setup.dylib = made
+kit/prebuilt/obj/libhakios-statusbar.dylib = made
+kit/prebuilt/obj/libhakios-store.dylib = made
+kit/prebuilt/obj/libhakios-tweaks.dylib = made
+kit/prebuilt/obj/libhakios-wallpaper.dylib = made
+kit/prebuilt/obj/libhakios-weather.dylib = made
+kit/prebuilt/obj/libhakios.dylib = made
+kit/prebuilt/obj/liblocationd-silo.dylib = made
+kit/prebuilt/obj/logkeep = made
+kit/prebuilt/obj/net_test = made
+kit/prebuilt/obj/oslog = made
+kit/prebuilt/obj/pm_test = made
+kit/prebuilt/obj/record_test = made
+kit/prebuilt/obj/rwtouch = made
+kit/prebuilt/obj/stage0 = made
+kit/prebuilt/obj/to_bench = made
+kit/prebuilt/obj/torch_test = made
+kit/prebuilt/obj/var_store = made
+kit/prebuilt/obj/xtra_fetch = made

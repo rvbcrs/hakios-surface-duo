@@ -1,0 +1,53 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: rvbcrs <11782065+rvbcrs@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 01:02:23 +0100
+Subject: [PATCH 44/48] unpack: on a Mac, macOS reads the images
+
+7-Zip 26.02 opens no sealed APFS volume, which the cryptexes and the ExclaveOS image of the iPhone Duo's iOS 27.2
+are. Of the root file system, which it opens, it changes the links (an absolute one leads into the directory of
+the files) and the rights (no setuid, nothing for the group). On a Mac each image is mounted read-only and copied.
+---
+ darwin/tools/unpack.sh | 23 ++++++++++++++++++++++-
+ 1 file changed, 22 insertions(+), 1 deletion(-)
+
+diff --git a/darwin/tools/unpack.sh b/darwin/tools/unpack.sh
+index 964c437a..aaefeca8 100755
+--- a/darwin/tools/unpack.sh
++++ b/darwin/tools/unpack.sh
+@@ -117,6 +117,22 @@ var_skel() { # var_skel IMAGE
+ 	echo "unpack.sh: var.skel: $(grep -c . "$OUT/var.skel") entries"
+ }
+ 
++# On a Mac macOS reads the image itself. 7-Zip (26.02) opens no sealed APFS volume, which the cryptexes and the
++# ExclaveOS image of the iPhone Duo's iOS 27.2 are, and of one that it opens it changes the links (an absolute one
++# leads into the directory of the files) and the rights (no setuid, nothing for the group). The mount shows the
++# compressed files as they are read.
++from_mount() { # from_mount IMAGE DIR
++	local failed=0 at
++	at=$(mktemp -d)		# (not in WORK: macOS mounts nothing inside a volume that is a disk image itself)
++	mkdir -p "$2"
++	hdiutil attach -readonly -nobrowse -mountpoint "$at" "$1" > /dev/null
++	# (all but the empty /.file, which nobody may read; GLOBIGNORE takes the other hidden names in)
++	(GLOBIGNORE=$at/.file; cp -Rp "$at"/* "$2/") || failed=1
++	hdiutil detach -quiet "$at" || hdiutil detach -quiet -force "$at"
++	rmdir "$at"
++	return $failed
++}
++
+ unpack() { # unpack NAME PATH-IN-IPSW
+ 	local dir=$OUT/$1 image
+ 	if [ -f "$dir/.done" ]; then
+@@ -131,7 +147,12 @@ unpack() { # unpack NAME PATH-IN-IPSW
+ 	rm -rf "$dir"
+ 	echo "unpack.sh: $1: $2"
+ 	image=$(image "$2")
+-	7z x -y -snl "$image" -o"$dir" > "$WORK/7z.log" 2>&1 || true
++	: > "$WORK/7z.log"
++	if [ "$(uname)" = Darwin ]; then
++		from_mount "$image" "$dir"
++	else
++		7z x -y -snl "$image" -o"$dir" > "$WORK/7z.log" 2>&1 || true
++	fi
+ 	[ "$1" = rootfs ] && var_skel "$image"
+ 	rm "$image"
+ 	if ! grep -q '^Everything is Ok' "$WORK/7z.log"; then

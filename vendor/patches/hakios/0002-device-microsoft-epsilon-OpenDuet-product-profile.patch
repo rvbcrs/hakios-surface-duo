@@ -1,0 +1,63 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: rvbcrs <11782065+rvbcrs@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 18:18:51 +0100
+Subject: [PATCH 02/48] device/microsoft/epsilon: OpenDuet product profile
+
+The Surface Duo 1 (SM8150, fastboot product surfaceduo) for
+tools/package.py: boot image header version 2, page 4096 and the OS
+version of the phone's own boot image, the cont_splash_region of its
+device tree as the framebuffer, and boot arguments that drive nothing
+for the first boots. Darwin 27.2 24B119 with iPhone12,1 files: a
+temporary bring-up identity.
+---
+ device/microsoft/epsilon/product.json | 41 +++++++++++++++++++++++++++
+ 1 file changed, 41 insertions(+)
+ create mode 100644 device/microsoft/epsilon/product.json
+
+diff --git a/device/microsoft/epsilon/product.json b/device/microsoft/epsilon/product.json
+new file mode 100644
+index 00000000..f0786b4e
+--- /dev/null
++++ b/device/microsoft/epsilon/product.json
+@@ -0,0 +1,41 @@
++{
++  "codename": "epsilon",
++  "vendor": "microsoft",
++  "title": "Microsoft Surface Duo",
++  "product": "hakios_epsilon",
++  "soc": "sm8150",
++  "soc_family": "sm8xxx",
++  "gpu": "Adreno 640",
++  "cpus": 8,
++  "framebuffer": "0x9C000000",
++  "display": {
++    "width": 1350,
++    "height": 1800
++  },
++  "default_defconfig": "phone_first",
++  "boot": {
++    "fastboot_product": "surfaceduo",
++    "header_version": 2,
++    "page": 4096,
++    "ab": true,
++    "dynamic_partitions": true,
++    "os_version": 369099128
++  },
++  "bootargs": [
++    "-v",
++    "console_screen=1",
++    "cpus=1",
++    "gpu=0",
++    "wifi=0",
++    "adsp=0",
++    "touchscreen=0",
++    "backlight=0",
++    "thermal=0"
++  ],
++  "apple": {
++    "name": "iPhone 11",
++    "model": "iPhone12,1",
++    "system": "iOS",
++    "build": "24B119"
++  }
++}

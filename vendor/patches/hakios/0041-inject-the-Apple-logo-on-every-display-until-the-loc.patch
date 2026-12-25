@@ -1,0 +1,277 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: rvbcrs <11782065+rvbcrs@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 09:36:52 +0100
+Subject: [PATCH 41/48] inject: the Apple logo on every display, until the lock
+ screen has its wallpaper
+
+backboardd shows the Apple logo on the first display of its list only
+while iOS starts, and a spinner on every other. On a phone that folds
+the display its owner looks at may be the other. While iOS starts the
+spinner's layer gets the logo, read from ProgressUI on the phone, and
+stands still. On an inner display of two panels it goes to the middle of
+the panel the cover display is on, not on the seam.
+
+SpringBoard has the logo taken away when its own start is over. The
+wallpaper is another process's and came about six seconds later, with a
+black screen until then. The logo now goes when the wallpaper's scene
+has its content, after 15 seconds at the latest (24B91020).
+
+Seen on a Surface Duo folded back, four starts. Unfolded, both displays'
+logo was seen before the wait for the wallpaper was added.
+---
+ userland/userland/src/inject.c    | 144 ++++++++++++++++++++++++++++++
+ userland/userland/src/inject_sb.c |  72 +++++++++++++++
+ 2 files changed, 216 insertions(+)
+
+diff --git a/userland/userland/src/inject.c b/userland/userland/src/inject.c
+index 70cd82c8..03e9f8d6 100644
+--- a/userland/userland/src/inject.c
++++ b/userland/userland/src/inject.c
+@@ -732,6 +732,149 @@ window_server_fixes(void)
+ 	    orig_finish_update && orig_renderer && orig_render_update ? "installed" : "INCOMPLETE");
+ }
+ 
++/* ---- backboardd: the Apple logo while iOS starts, on every display ------------------------------------- */
++
++/*
++ * While iOS starts, backboardd shows the Apple logo on the first display of its list only, and on every other the
++ * spinner it has for a SpringBoard that starts again (-[BKBootUIOverlayVendor _overlayForDisplays:level:]: "the Apple
++ * Logo can only be laid out for the legacy main display"). On a phone that folds, the one its owner looks at may be the
++ * other. The spinner is a layer with an image in the middle of its display, whichever that is: while iOS starts it gets
++ * the logo for its image, and stands still. After that it is the spinner again. The first display gets the same: its own
++ * logo (ProgressUI's window) stayed black on the Surface Duo's cover display (physical, 2026-12-22).
++ *
++ * An inner display that is two panels side by side (the kernel's fbdual) has their seam in its middle. There the logo
++ * goes to the middle of the panel the cover display is on.
++ */
++struct logo_rect { double x, y, width, height; };       /* (CGRect; CoreGraphics is not linked here) */
++struct logo_point { double x, y; };
++
++static id (*spinner_layer)(id, SEL, id);
++static id (*logo_overlay)(Class, SEL, float, id);
++static void (*spinner_starts)(id, SEL);
++static void *apple_logo;                                /* (a CGImage) */
++static dispatch_once_t apple_logo_once;
++static double apple_logo_width, apple_logo_height;
++
++static bool
++ios_is_starting(void)
++{
++	Class cls = objc_getClass("BKFirstBootDetector");
++	id detector = cls ? ((id (*)(Class, SEL))objc_msgSend)(cls, sel_registerName("sharedInstance")) : NULL;
++
++	return detector != NULL && ((BOOL (*)(id, SEL))objc_msgSend)(detector, sel_registerName("isFirstBoot"));
++}
++
++/* where the middle of the cover display's place is on the inner display's width, 0 to 1; 0.5 without such a one */
++static double
++logo_across(void)
++{
++	static const char *const names[] = { " fbcover_x=", " fbcover_w=", " fbwidth=", " fbheight=", " fbinner_w=", " fbinner_h=" };
++	double value[6];
++	char arguments[1024] = "";
++	size_t size = sizeof(arguments) - 1;
++
++	if (sysctlbyname("kern.bootargs", arguments, &size, NULL, 0) != 0) {
++		return 0.5;
++	}
++	for (unsigned i = 0; i < 6; i++) {
++		const char *found = strstr(arguments, names[i]);
++
++		if (found == NULL || (value[i] = strtod(found + strlen(names[i]), NULL)) <= 0) {
++			return 0.5;
++		}
++	}
++	/* (the cover display is as high as the panels, and the inner one covers all of them) */
++	return (value[0] + value[1] / 2) / (value[1] * value[3] / value[2] * value[4] / value[5]);
++}
++
++static void
++load_apple_logo(__unused void *context)
++{
++	void *(*provider_with_file)(const char *) = (void *(*)(const char *))dlsym(RTLD_DEFAULT, "CGDataProviderCreateWithFilename");
++	void *(*image_from_png)(void *, const double *, bool, int) =
++	    (void *(*)(void *, const double *, bool, int))dlsym(RTLD_DEFAULT, "CGImageCreateWithPNGDataProvider");
++	size_t (*width)(void *) = (size_t (*)(void *))dlsym(RTLD_DEFAULT, "CGImageGetWidth");
++	size_t (*height)(void *) = (size_t (*)(void *))dlsym(RTLD_DEFAULT, "CGImageGetHeight");
++	void *file = provider_with_file != NULL ?
++	    provider_with_file("/System/Library/PrivateFrameworks/ProgressUI.framework/apple-logo@3x~iphone.png") : NULL;
++
++	if (file != NULL && image_from_png != NULL && width != NULL && height != NULL &&
++	    (apple_logo = image_from_png(file, NULL, true, 0)) != NULL) {
++		apple_logo_width = (double)width(apple_logo);
++		apple_logo_height = (double)height(apple_logo);
++	}
++	if (file != NULL) {
++		CFRelease(file);
++	}
++}
++
++static id
++logo_for_spinner(id self, SEL selector, id presentation)
++{
++	id layer = spinner_layer(self, selector, presentation);
++
++	if (layer != NULL && ios_is_starting()) {
++		dispatch_once_f(&apple_logo_once, NULL, load_apple_logo);
++		if (apple_logo != NULL) {
++			struct logo_rect bounds = { 0, 0, apple_logo_width, apple_logo_height };
++			struct logo_point middle = ((struct logo_point (*)(id, SEL))objc_msgSend)(layer, sel_registerName("position"));
++
++			((void (*)(id, SEL, struct logo_rect))objc_msgSend)(layer, sel_registerName("setBounds:"), bounds);
++			((void (*)(id, SEL, id))objc_msgSend)(layer, sel_registerName("setContents:"), (id)apple_logo);
++			if (middle.x > middle.y) {      /* (wider than high: the inner one) */
++				/* (the anchor, for the position is set again when the display's size changes) */
++				struct logo_point anchor = { 0.5 - (logo_across() - 0.5) * 2 * middle.x / apple_logo_width, 0.5 };
++
++				((void (*)(id, SEL, struct logo_point))objc_msgSend)(layer, sel_registerName("setAnchorPoint:"), anchor);
++			}
++		}
++		say("hakios: the start's spinner: %s\n",
++		    apple_logo != NULL ? "the Apple logo in its place" : "left, the Apple logo could not be read");
++	}
++	return layer;
++}
++
++/* +[BKDisplayRenderOverlayAppleLogo overlayWithLevel:display:], asked for only while iOS starts */
++static id
++spinner_for_logo(Class cls, SEL selector, float level, id display)
++{
++	Class spinner = objc_getClass("BKDisplayRenderOverlaySpinny");
++
++	dispatch_once_f(&apple_logo_once, NULL, load_apple_logo);
++	return apple_logo != NULL ? ((id (*)(Class, SEL, float, id))objc_msgSend)(spinner, selector, level, display) :
++	    logo_overlay(cls, selector, level, display);
++}
++
++static void
++logo_stands_still(id self, SEL selector)
++{
++	id layer = ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("contentLayer"));
++
++	if (apple_logo == NULL || layer == NULL ||
++	    ((id (*)(id, SEL))objc_msgSend)(layer, sel_registerName("contents")) != (id)apple_logo) {
++		spinner_starts(self, selector);
++	}
++}
++
++static void
++apple_logo_on_every_display(void)
++{
++	Class cls = objc_getClass("BKDisplayRenderOverlaySpinny");
++	Method layer = cls ? class_getInstanceMethod(cls, sel_registerName("_prepareContentLayerForPresentation:")) : NULL;
++	Method starts = cls ? class_getInstanceMethod(cls, sel_registerName("_startAnimating")) : NULL;
++	Class logo = objc_getClass("BKDisplayRenderOverlayAppleLogo");
++	Method overlay = logo ? class_getClassMethod(logo, sel_registerName("overlayWithLevel:display:")) : NULL;
++
++	if (layer == NULL || starts == NULL || overlay == NULL ||
++	    class_getClassMethod(cls, sel_registerName("overlayWithLevel:display:")) == NULL) {
++		say("hakios: the start's spinner is not this build's: left alone\n");
++		return;
++	}
++	spinner_layer = (id (*)(id, SEL, id))method_setImplementation(layer, (IMP)logo_for_spinner);
++	spinner_starts = (void (*)(id, SEL))method_setImplementation(starts, (IMP)logo_stands_still);
++	logo_overlay = (id (*)(Class, SEL, float, id))method_setImplementation(overlay, (IMP)spinner_for_logo);
++}
++
+ /* ---- backboardd: no ambient light sensor ------------------------------------------------------------ */
+ 
+ /*
+@@ -3369,6 +3512,7 @@ hakios_init(void)
+ 		edr_server_start();
+ 		warmup_off_the_main_thread();
+ 		inner_display_turned();
++		apple_logo_on_every_display();
+ 		/*
+ 		 * No layer detached to the display: the window server hands an app's full-screen Metal layer (Maps' map) to the
+ 		 * display as a plane of its own under its frame, and this display has no planes -- MiniIOMobileFramebuffer puts
+diff --git a/userland/userland/src/inject_sb.c b/userland/userland/src/inject_sb.c
+index 98b77e64..c0ddc15f 100644
+--- a/userland/userland/src/inject_sb.c
++++ b/userland/userland/src/inject_sb.c
+@@ -2362,6 +2362,76 @@ inner_poster_turns(void)
+ 	say("hakios: the inner display's poster turns with it: PaperBoardUI asks for DISPLAY_TYPE_AUX\n");
+ }
+ 
++/*
++ * THE BOOT LOGO STAYS UNTIL THERE IS SOMETHING TO SEE (24B91020). SpringBoard has backboardd take the Apple logo away as
++ * soon as its own start is over (SBStartupTransitionController; the dismiss actions of BackBoardServices). The wallpaper
++ * is another process's, whose first picture may take seconds more, and the lock screen shows nothing before it: the logo
++ * went and the screen was black for about 6 s (physical, 22.12). Here the logo goes when the wallpaper's scene has its
++ * content (-[PBUIPosterViewController _isSceneContentReady]), and after BOOT_LOGO_LOOKS looks in any case. SpringBoard's
++ * own -[SBWallpaperControllerCoordinator _notifyWhenWallpaperReadyToTransferWithTimeout:completion:] is no use for it: it
++ * asks whether the wallpaper may go to another display, and says yes at once, seconds before there is a picture.
++ */
++#define BOOT_LOGO_LOOK_EVERY (50 * NSEC_PER_MSEC)
++#define BOOT_LOGO_LOOKS 300                              /* 15 s */
++
++static void (*original_boot_logo_dismiss)(id self, SEL selector, id animation);
++
++/* PaperBoardUI's controller of the wallpaper on the active display; NULL where there is none (yet) */
++static id
++poster_controller(void)
++{
++	static const char *const way[] = { "wallpaperControllerCoordinator", "posterWallpaperViewController" };
++	Class application = objc_getClass("UIApplication");
++	id at = application != NULL ? ((id (*)(Class, SEL))objc_msgSend)(application, sel_registerName("sharedApplication")) : NULL;
++
++	for (unsigned i = 0; i < 2 && at != NULL; i++) {
++		SEL next = sel_registerName(way[i]);
++
++		at = class_getInstanceMethod(object_getClass(at), next) != NULL ? ((id (*)(id, SEL))objc_msgSend)(at, next) : NULL;
++	}
++	/* (the controllers around it: PBUIPosterWallpaperRemoteViewController, PBUIPosterWallpaperViewController) */
++	for (unsigned i = 0; at != NULL && class_getInstanceMethod(object_getClass(at), sel_registerName("_isSceneContentReady")) == NULL; i++) {
++		Ivar inner = class_getInstanceVariable(object_getClass(at), "_posterController");
++
++		if (inner == NULL) {
++			inner = class_getInstanceVariable(object_getClass(at), "_viewController");
++		}
++		at = inner != NULL && i < 4 ? object_getIvar(at, inner) : NULL;
++	}
++	return at;
++}
++
++static void
++boot_logo_look(id dismiss_action, SEL selector, id animation, unsigned looks)
++{
++	id poster = poster_controller();
++	bool ready = poster != NULL && ((BOOL (*)(id, SEL))objc_msgSend)(poster, sel_registerName("_isSceneContentReady"));
++
++	if (!ready && looks < BOOT_LOGO_LOOKS) {
++		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, BOOT_LOGO_LOOK_EVERY), dispatch_get_main_queue(), ^{
++			boot_logo_look(dismiss_action, selector, animation, looks + 1);
++		});
++		return;
++	}
++	say("hakios: the boot logo goes, %u looks at the wallpaper after SpringBoard asked: it %s\n", looks,
++	    ready ? "has its content" : poster != NULL ? "still has no content" : "is not there");
++	original_boot_logo_dismiss(dismiss_action, selector, animation);
++	if (animation != NULL) {
++		CFRelease(animation);
++	}
++	CFRelease(dismiss_action);
++}
++
++static void
++boot_logo_dismiss(id self, SEL selector, id animation)
++{
++	CFRetain(self);
++	if (animation != NULL) {
++		CFRetain(animation);
++	}
++	boot_logo_look(self, selector, animation, 0);
++}
++
+ __attribute__((constructor))
+ static void
+ hakios_springboard_init(void)
+@@ -2469,6 +2539,8 @@ hakios_springboard_init(void)
+ 			inner_poster_turns();
+ 		}
+ 	}
++	replace_method("BKSDisplayInterstitialRenderOverlayDismissAction", "dismissWithAnimation:",
++	    0x189fbfe10UL /* BackBoardServices 24B91020 */, (IMP)boot_logo_dismiss, (IMP *)&original_boot_logo_dismiss);
+ 	/*
+ 	 * Battery hooks on UIDevice: these are the methods every app and SpringBoard itself calls, so
+ 	 * hooking them here in the SpringBoard process covers both the status bar and any app that

@@ -1,0 +1,72 @@
+# The public repository (tools/kit_release.py --repository): what the kit is made from, as kit/files.txt is for the kit.
+README.md = kit/README.md
+screenshots.jpg = kit/screenshots.jpg
+start.sh = kit/start.sh
+NOTICE.md = kit/NOTICE.md
+LICENSES = kit/LICENSES
+.gitignore
+sources.json = made
+docs/building.md
+docs/hakios-epsilon.md
+kit
+hakios/epsilon
+
+# Our changes to HakiOS and to HackiOS UEFI, and the UEFI that starts before it.
+vendor/patches/hakios
+vendor/patches/xnu-uefi
+firmware/Duo1RamPkg
+src/fdt.c
+src/fdt.h
+
+tools/Dockerfile.uefi
+tools/bootimage.py
+tools/build_uefi.sh
+tools/check_public_sources.py
+tools/check_uefi.py
+tools/duet_stage.py
+tools/duo.py
+tools/hakios-macos-env.sh
+tools/hakios.py
+tools/hakios_ram.py
+tools/kit_build.py
+tools/kit_device.py
+tools/kit_fd.py
+tools/kit_fill.py
+tools/kit_guide.py
+tools/kit_install.py
+tools/kit_log.py
+tools/kit_release.py
+tools/kit_storage.py
+tools/openduet.py
+tools/prepare_gpu_firmware.py
+tools/prepare_sensor_files.py
+tools/prepare_uefi.py
+tools/ram_payload.py
+tools/trust_cache.py
+tools/twrp_zip.py
+tools/ulog_ram.py
+
+tests/fake_phone.py
+tests/ram_payload_host.c
+tests/ram_payload_lzma_host.c
+tests/ram_payload_relocation_host.c
+tests/ram_payload_sec_host.c
+tests/test_duet_stage.py
+tests/test_gpu_firmware.py
+tests/test_hakios_ram.py
+tests/test_hakios_tool.py
+tests/test_kit_build.py
+tests/test_kit_fd.py
+tests/test_kit_fill.py
+tests/test_kit_guide.py
+tests/test_kit_install.py
+tests/test_kit_log.py
+tests/test_kit_prebuilt.py
+tests/test_kit_release.py
+tests/test_kit_start.py
+tests/test_kit_storage.py
+tests/test_openduet.py
+tests/test_ram_payload.py
+tests/test_ram_payload_lzma.py
+tests/test_twrp_zip.py
+tests/test_ulog_ram.py

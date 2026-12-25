@@ -1,0 +1,259 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: rvbcrs <11782065+rvbcrs@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 22:34:40 +0100
+Subject: [PATCH 11/48] a64emu: PAuth_LR, CPA and CSSC
+
+The iPhone Duo's iOS 27 is built for a core with all three. pacstrip rewrites PAuth_LR
+and CPA in the cache; what it does not reach (code outside the sections it walks,
+code made at run time) comes here and gets the same meaning: RETA*SPPC(R) return
+through x30, the other PAuth_LR forms do nothing, ADDPT/SUBPT/MADDPT/MSUBPT compute
+without the check (SP allowed where ADDPT allows it). CSSC has no one-word form and
+is emulated: ABS, CNT, CTZ, and SMAX/SMIN/UMAX/UMIN in register and immediate form,
+W and X, register 31 the zero register.
+
+workbench/a64emu_test armv9_instructions checks each, with clang's encodings.
+---
+ arch/arm64/kernel/a64emu.c | 97 ++++++++++++++++++++++++++++++++++++--
+ workbench/a64emu_test.c    | 84 +++++++++++++++++++++++++++++++++
+ 2 files changed, 178 insertions(+), 3 deletions(-)
+
+diff --git a/arch/arm64/kernel/a64emu.c b/arch/arm64/kernel/a64emu.c
+index 08257a06..300468bb 100644
+--- a/arch/arm64/kernel/a64emu.c
++++ b/arch/arm64/kernel/a64emu.c
+@@ -17,6 +17,13 @@
+  *   LDAPUR, LDAPURS, STLUR (RCPC2)     the access, with a barrier for the acquire or release order
+  *   FJCVTZS (JSCVT)                    JavaScript's double -> int32, Z when exact
+  *   SB                                 nothing (the exception return is a context synchronization)
++ *   PAuth_LR (ARMv9.5): RETA*SPPC #label, RETA*SPPCR Xm  return through x30; PAC*SPPC, PACNBI*SPPC,
++ *                      AUTI*SPPC #label, AUTI*SPPCR Xn, *171615   nothing (LR or X17 stays as it is)
++ *   ADDPT/SUBPT, MADDPT/MSUBPT (CPA)  ADD/SUB (Xd|SP, Xn|SP, Xm << amount), MADD/MSUB: without the check
++ *   ABS, CNT, CTZ, SMAX/SMIN/UMAX/UMIN (CSSC)   the value, register and immediate forms, W and X
++ *
++ * (The iPhone Duo's iOS 27 is built for a core with all three. pacstrip rewrites PAuth_LR and CPA in the cache;
++ * CSSC has no one-instruction equivalent, and its 0.7 million words of the 27.2 cache come here.)
+  *
+  * Anything else stays an undefined instruction (EXC_BAD_INSTRUCTION), as before. The first few
+  * emulations of each kind are logged with the process and the address.
+@@ -39,10 +46,10 @@
+ bool hakios_a64emu(arm_context_t *context);
+ 
+ enum {
+-	EMU_RET, EMU_BR, EMU_BLR, EMU_PAC, EMU_PACGA, EMU_LDRA, EMU_RCPC2, EMU_FJCVTZS, EMU_SB, EMU_KINDS
++	EMU_RET, EMU_BR, EMU_BLR, EMU_PAC, EMU_PACGA, EMU_LDRA, EMU_RCPC2, EMU_FJCVTZS, EMU_SB, EMU_CPA, EMU_CSSC, EMU_KINDS
+ };
+ static const char *const emu_names[EMU_KINDS] = {
+-	"RETAA/RETAB", "BRAA*", "BLRAA*", "PAC/AUT", "PACGA", "LDRAA/LDRAB", "LDAPUR/STLUR", "FJCVTZS", "SB"
++	"RETAA/RETAB", "BRAA*", "BLRAA*", "PAC/AUT", "PACGA", "LDRAA/LDRAB", "LDAPUR/STLUR", "FJCVTZS", "SB", "ADDPT*", "CSSC"
+ };
+ static uint64_t emu_count[EMU_KINDS];
+ 
+@@ -142,6 +149,21 @@ js_int32(uint64_t bits, bool *exact)
+ 	return negative ? (uint32_t)-result : result;
+ }
+ 
++/* CSSC's SMAX (opc 0), UMAX (1), SMIN (2), UMIN (3) of a and b, 32 bits wide unless x */
++static uint64_t
++cssc_minmax(unsigned opc, bool x, uint64_t a, uint64_t b)
++{
++	bool is_signed = (opc & 1) == 0, is_min = (opc & 2) != 0, less;
++
++	if (!x) {
++		a = is_signed ? (uint64_t)(int64_t)(int32_t)a : (uint32_t)a;
++		b = is_signed ? (uint64_t)(int64_t)(int32_t)b : (uint32_t)b;
++	}
++	less = is_signed ? (int64_t)a < (int64_t)b : a < b;
++	a = less == is_min ? a : b;
++	return x ? a : (uint32_t)a;
++}
++
+ static bool
+ emulate(arm_context_t *context, uint32_t instr, unsigned *kind)
+ {
+@@ -149,7 +171,8 @@ emulate(arm_context_t *context, uint32_t instr, unsigned *kind)
+ 	uint64_t pc = get_saved_state_pc(ss);
+ 	unsigned rd = instr & 31, rn = (instr >> 5) & 31, rm = (instr >> 16) & 31;
+ 
+-	if ((instr & 0xfffffbffU) == 0xd65f0bffU) {                     /* RETAA, RETAB */
++	/* RETAA, RETAB (Xm 31); RETAASPPCR, RETABSPPCR Xm; RETAASPPC, RETABSPPC #label */
++	if ((instr & 0xfffffbe0U) == 0xd65f0be0U || (instr & 0xffc0001fU) == 0x5500001fU) {
+ 		*kind = EMU_RET;
+ 		set_saved_state_pc(ss, get_saved_state_reg(ss, 30));
+ 		return true;
+@@ -174,6 +197,74 @@ emulate(arm_context_t *context, uint32_t instr, unsigned *kind)
+ 		set_saved_state_pc(ss, pc + 4);
+ 		return true;
+ 	}
++	switch (instr) {
++	case 0xdac1a3feU: case 0xdac1a7feU:                             /* PACIASPPC, PACIBSPPC */
++	case 0xdac183feU: case 0xdac187feU:                             /* PACNBIASPPC, PACNBIBSPPC */
++	case 0xdac18bfeU: case 0xdac18ffeU:                             /* PACIA171615, PACIB171615 */
++	case 0xdac1bbfeU: case 0xdac1bffeU:                             /* AUTIA171615, AUTIB171615 */
++		*kind = EMU_PAC;
++		set_saved_state_pc(ss, pc + 4);
++		return true;
++	}
++	if ((instr & 0xfffff81fU) == 0xdac1901eU || (instr & 0xffc0001fU) == 0xf380001fU) {     /* AUTI*SPPCR, AUTI*SPPC */
++		*kind = EMU_PAC;
++		set_saved_state_pc(ss, pc + 4);
++		return true;
++	}
++	if ((instr & 0xbfe0e000U) == 0x9a002000U) {                     /* ADDPT, SUBPT Xd|SP, Xn|SP, Xm, LSL #0..7 */
++		uint64_t n = xreg(ss, rn, true), m = xreg(ss, rm, false) << ((instr >> 10) & 7);
++
++		*kind = EMU_CPA;
++		set_xreg(ss, rd, (instr & (1U << 30)) ? n - m : n + m, true);
++		set_saved_state_pc(ss, pc + 4);
++		return true;
++	}
++	if ((instr & 0xffe00000U) == 0x9b600000U) {                     /* MADDPT, MSUBPT Xd, Xn, Xm, Xa */
++		uint64_t product = xreg(ss, rn, false) * xreg(ss, rm, false), a = xreg(ss, (instr >> 10) & 31, false);
++
++		*kind = EMU_CPA;
++		set_xreg(ss, rd, (instr & (1U << 15)) ? a - product : a + product, false);
++		set_saved_state_pc(ss, pc + 4);
++		return true;
++	}
++	if ((instr & 0x7ffff800U) == 0x5ac01800U || (instr & 0x7ffffc00U) == 0x5ac02000U) {     /* CTZ, CNT, ABS */
++		bool x = (instr >> 31) != 0;
++		uint64_t v = xreg(ss, rn, false), r;
++
++		if (!x) {
++			v = (uint32_t)v;
++		}
++		switch ((instr >> 10) & 0x3f) {
++		case 6:                                                 /* CTZ */
++			r = v ? (uint64_t)__builtin_ctzll(v) : (x ? 64 : 32);
++			break;
++		case 7:                                                 /* CNT */
++			r = (uint64_t)__builtin_popcountll(v);
++			break;
++		default:                                                /* ABS */
++			r = x ? ((int64_t)v < 0 ? -v : v) : (uint32_t)((int32_t)v < 0 ? -(uint32_t)v : (uint32_t)v);
++			break;
++		}
++		*kind = EMU_CSSC;
++		set_xreg(ss, rd, r, false);
++		set_saved_state_pc(ss, pc + 4);
++		return true;
++	}
++	if ((instr & 0x7fc00000U) == 0x11c00000U && ((instr >> 18) & 0xf) < 4) {      /* SMAX/UMAX/SMIN/UMIN #imm8 */
++		unsigned opc = (instr >> 18) & 3, imm = (instr >> 10) & 0xff;
++		uint64_t b = (opc & 1) ? imm : (uint64_t)(int64_t)(int8_t)imm;
++
++		*kind = EMU_CSSC;
++		set_xreg(ss, rd, cssc_minmax(opc, (instr >> 31) != 0, xreg(ss, rn, false), b), false);
++		set_saved_state_pc(ss, pc + 4);
++		return true;
++	}
++	if ((instr & 0x7fe0f000U) == 0x1ac06000U) {                     /* SMAX/UMAX/SMIN/UMIN register */
++		*kind = EMU_CSSC;
++		set_xreg(ss, rd, cssc_minmax((instr >> 10) & 3, (instr >> 31) != 0, xreg(ss, rn, false), xreg(ss, rm, false)), false);
++		set_saved_state_pc(ss, pc + 4);
++		return true;
++	}
+ 	if ((instr & 0xffe0fc00U) == 0x9ac03000U) {                     /* PACGA */
+ 		*kind = EMU_PACGA;
+ 		set_xreg(ss, rd, xreg(ss, rn, false) ^ xreg(ss, rm, false), false);
+diff --git a/workbench/a64emu_test.c b/workbench/a64emu_test.c
+index 9a498f64..d98251a9 100644
+--- a/workbench/a64emu_test.c
++++ b/workbench/a64emu_test.c
+@@ -351,6 +351,89 @@ each_instruction(void)
+ 	CHECK(emu_lines == 4, "%u lines for 2000 SB", emu_lines);
+ }
+ 
++/* The iPhone Duo's iOS 27 (built for a core with PAuth_LR, CPA and CSSC): encodings as clang -march=armv9.5-a assembles them */
++static void
++armv9_instructions(void)
++{
++	const uint64_t lr = 30 * 0x1111ull, sp = DATA + 0x100;
++
++	thread_at(0x552003bf);                  /* RETABSPPC #label */
++	CHECK(trap() && PC == lr, "RETABSPPC");
++	thread_at(0xd65f0bf0);                  /* RETAASPPCR X16 */
++	CHECK(trap() && PC == lr, "RETAASPPCR");
++	thread_at(0xdac1a7fe);                  /* PACIBSPPC */
++	CHECK(trap() && PC == CODE + 4 && X(30) == lr, "PACIBSPPC");
++	thread_at(0xdac197de);                  /* AUTIBSPPCR X30 */
++	CHECK(trap() && PC == CODE + 4 && X(30) == lr, "AUTIBSPPCR");
++	thread_at(0xf38000df);                  /* AUTIASPPC #label */
++	CHECK(trap() && PC == CODE + 4, "AUTIASPPC");
++	thread_at(0xdac1bffe);                  /* AUTIB171615 */
++	CHECK(trap() && PC == CODE + 4 && X(17) == 17 * 0x1111ull, "AUTIB171615");
++
++	thread_at(0x9a022020);                  /* ADDPT X0, X1, X2 */
++	CHECK(trap() && X(0) == 0x3333 && PC == CODE + 4, "ADDPT: 0x%llx", (unsigned long long)X(0));
++	thread_at(0x9a053c83);                  /* ADDPT X3, X4, X5, LSL #7 */
++	CHECK(trap() && X(3) == 0x4444 + (0x5555ull << 7), "ADDPT LSL 7");
++	thread_at(0x9a0223ff);                  /* ADDPT SP, SP, X2 */
++	CHECK(trap() && context.ss.sp == sp + 0x2222, "ADDPT SP");
++	thread_at(0xda02303f);                  /* SUBPT SP, X1, X2, LSL #4 */
++	CHECK(trap() && context.ss.sp == 0x1111 - (0x2222ull << 4), "SUBPT SP");
++	thread_at(0x9b620c20);                  /* MADDPT X0, X1, X2, X3 */
++	CHECK(trap() && X(0) == 0x3333 + 0x1111ull * 0x2222, "MADDPT");
++	thread_at(0x9b628c20);                  /* MSUBPT X0, X1, X2, X3 */
++	CHECK(trap() && X(0) == 0x3333 - 0x1111ull * 0x2222, "MSUBPT");
++
++	thread_at(0x5ac02041);                  /* ABS W1, W2 */
++	X(2) = 0xfffffffffffffffdull;
++	CHECK(trap() && X(1) == 3, "ABS W: 0x%llx", (unsigned long long)X(1));
++	thread_at(0xdac02041);                  /* ABS X1, X2 */
++	X(2) = (uint64_t)-5;
++	CHECK(trap() && X(1) == 5, "ABS X");
++	thread_at(0xdac01c41);                  /* CNT X1, X2 */
++	X(2) = 0xf0f0;
++	CHECK(trap() && X(1) == 8, "CNT");
++	thread_at(0x5ac01841);                  /* CTZ W1, W2: the low 32 bits are 0 */
++	X(2) = 0x100000000ull;
++	CHECK(trap() && X(1) == 32, "CTZ W: %llu", (unsigned long long)X(1));
++	thread_at(0xdac01841);                  /* CTZ X1, X2 */
++	X(2) = 0x100000000ull;
++	CHECK(trap() && X(1) == 32, "CTZ X");
++	thread_at(0xdac01841);
++	X(2) = 0;
++	CHECK(trap() && X(1) == 64, "CTZ X of 0");
++
++	thread_at(0x11c3f441);                  /* SMAX W1, W2, #-3 */
++	X(2) = 0xfffffffffffffff0ull;
++	CHECK(trap() && X(1) == 0xfffffffdull, "SMAX W imm: 0x%llx", (unsigned long long)X(1));
++	thread_at(0x91c72041);                  /* UMAX X1, X2, #200 */
++	X(2) = 5;
++	CHECK(trap() && X(1) == 200, "UMAX X imm");
++	thread_at(0x91c81441);                  /* SMIN X1, X2, #5 */
++	X(2) = (uint64_t)-7;
++	CHECK(trap() && X(1) == (uint64_t)-7, "SMIN X imm");
++	thread_at(0x11cc1c41);                  /* UMIN W1, W2, #7 */
++	X(2) = 0x100000003ull;
++	CHECK(trap() && X(1) == 3, "UMIN W imm");
++	thread_at(0x91c00fe1);                  /* SMAX X1, XZR, #3 */
++	CHECK(trap() && X(1) == 3, "SMAX XZR");
++	thread_at(0x9ac36041);                  /* SMAX X1, X2, X3 */
++	X(2) = (uint64_t)-1, X(3) = 1;
++	CHECK(trap() && X(1) == 1, "SMAX X");
++	thread_at(0x1ac36441);                  /* UMAX W1, W2, W3 */
++	X(2) = 0xffffffffull, X(3) = 1;
++	CHECK(trap() && X(1) == 0xffffffffull, "UMAX W");
++	thread_at(0x9ac36841);                  /* SMIN X1, X2, X3 */
++	X(2) = (uint64_t)-1, X(3) = 1;
++	CHECK(trap() && X(1) == (uint64_t)-1, "SMIN X");
++	thread_at(0x9ac36c41);                  /* UMIN X1, X2, X3 */
++	X(2) = (uint64_t)-1, X(3) = 1;
++	CHECK(trap() && X(1) == 1, "UMIN X");
++	thread_at(0x91d00441);                  /* min/max #imm with opc 4: unallocated */
++	CHECK(!trap() && PC == CODE, "opc 4 left");
++	thread_at(0xdac19bfe);                  /* beside AUTIBSPPCR: unallocated */
++	CHECK(!trap() && PC == CODE, "dac19bfe left");
++}
++
+ #if defined(__aarch64__)
+ /* the processor's FJCVTZS W0, D1 (qemu-aarch64's has JSCVT): the result and Z */
+ static uint32_t
+@@ -432,6 +515,7 @@ main(int argc, char **argv)
+ 		{ "acquire_load_whole", acquire_load_whole }, { "ldraa_load_whole", ldraa_load_whole },
+ 		{ "release_store_whole", release_store_whole }, { "unaligned_and_bad", unaligned_and_bad },
+ 		{ "pac_unallocated_left", pac_unallocated_left }, { "each_instruction", each_instruction },
++		{ "armv9_instructions", armv9_instructions },
+ #if defined(__aarch64__)
+ 		{ "against_the_processor", against_the_processor },
+ #endif

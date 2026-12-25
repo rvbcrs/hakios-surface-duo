@@ -1,0 +1,19 @@
+#!/bin/bash
+# iOS 27.2 for a Surface Duo 1. ./duo alone goes through all of it; ./duo check, ./duo build and ./duo install are its parts.
+# README.md has the rest.
+# The first time it makes a Python environment of the kit's own, in .venv.
+cd "$(dirname "$0")" || exit 1
+case "$PWD" in *" "*) echo "This folder has a space in its name: $PWD. Move the kit to one without." >&2; exit 1 ;; esac
+export PATH="/opt/homebrew/bin:$PATH"          # (Homebrew that came a minute ago is not in this Terminal's yet)
+python=/opt/homebrew/opt/python@3.12/bin/python3.12
+if [ ! -x "$python" ]; then
+	echo "Python 3.12 is missing. Install Homebrew (https://brew.sh), then run: brew install python@3.12" >&2
+	exit 1
+fi
+if ! cmp -s requirements.txt .venv/made-from; then
+	echo "Making the kit's Python environment"
+	rm -rf .venv
+	"$python" -m venv .venv && .venv/bin/python -m pip install --quiet --disable-pip-version-check --only-binary :all: \
+		-r requirements.txt && cp requirements.txt .venv/made-from || exit 1
+fi
+exec .venv/bin/python tools/duo.py "$@"

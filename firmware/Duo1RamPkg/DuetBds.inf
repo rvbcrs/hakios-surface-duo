@@ -1,0 +1,51 @@
+[Defines]
+  INF_VERSION = 0x00010005
+  BASE_NAME = IosDuoDuetBds
+  FILE_GUID = 5d1f0c2e-8b7a-4c63-9e4d-2f6a1b3c7d90
+  MODULE_TYPE = DXE_DRIVER
+  VERSION_STRING = 1.0
+  ENTRY_POINT = DuetBdsInitialize
+[Sources]
+  DuetBds.c
+  DuetHandoff.h
+  Splash/Splash.h
+  Splash/Banner.h
+  Splash/Font.h
+  Splash/Mark.h
+  RamPayloadCore.c
+  RamPayloadLzma.c
+  fdt.c
+[Sources.AArch64]
+  DuetEnter.S
+[Packages]
+  MdePkg/MdePkg.dec
+  MdeModulePkg/MdeModulePkg.dec
+  ArmPkg/ArmPkg.dec
+  AndromedaPkg/AndromedaPkg.dec
+  # Not used here: the inherited DSC sets their PCDs, which must be declared by a module in the FDF.
+  OemPkg/OemPkg.dec
+  MsGraphicsPkg/MsGraphicsPkg.dec
+  AdvLoggerPkg/AdvLoggerPkg.dec
+  ShellPkg/ShellPkg.dec
+  SecurityPkg/SecurityPkg.dec
+[LibraryClasses]
+  ArmLib
+  ArmSmcLib
+  BaseLib
+  BaseMemoryLib
+  CacheMaintenanceLib
+  HobLib
+  IoLib
+  MemoryAllocationLib
+  PrintLib
+  UefiBootServicesTableLib
+  UefiDriverEntryPoint
+[Protocols]
+  gEfiBdsArchProtocolGuid
+  gEfiGraphicsOutputProtocolGuid
+[Depex]
+  TRUE
+
+[BuildOptions]
+  # rp_lzma_info and the pinned LZMA decoder (RamPayloadCore.c, RamPayloadLzma.c) for the packed full payload
+  *_*_*_CC_FLAGS = -DIOSDUO_DUET_PACKED=1

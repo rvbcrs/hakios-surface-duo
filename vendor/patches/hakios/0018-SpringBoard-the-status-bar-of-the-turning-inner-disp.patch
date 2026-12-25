@@ -1,0 +1,103 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: rvbcrs <11782065+rvbcrs@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 20:10:24 +0100
+Subject: [PATCH 18/48] SpringBoard: the status bar of the turning inner
+ display at its own height
+
+The bar UIKit made for the status bar window was as large as the window and resized
+with it, and -[SBStatusBarWindow setStatusBar:] keeps a bar's height, so
+STUIStatusBar's foreground view took every touch on the home screen. The bar is
+given its intrinsic height and only its width follows the window. Boot-arg
+sb_hitlog=1 logs what the status bar window's hit test answers (diagnostic).
+---
+ userland/userland/src/inject_sb.c | 62 +++++++++++++++++++++++++++++++
+ 1 file changed, 62 insertions(+)
+
+diff --git a/userland/userland/src/inject_sb.c b/userland/userland/src/inject_sb.c
+index 4fe3bc42..b7266b23 100644
+--- a/userland/userland/src/inject_sb.c
++++ b/userland/userland/src/inject_sb.c
+@@ -769,6 +769,31 @@ switcher_wallpaper_overlay(id self, SEL selector)
+  */
+ static void (*original_status_bar_scene_connected)(id self, SEL selector, id scene);
+ 
++/*
++ * The bar UIKit made for this window is as large as the window, and grows and shrinks with it (physical, 20.12:
++ * STUIStatusBar_Wrapper 951x669 on a 951x669 window). -setStatusBar: keeps its height, and STUIStatusBar answers a
++ * hit test with its foreground view wherever it is: the bar took every touch on the home screen. It is given its
++ * own height, its intrinsic one, and only its width follows the window.
++ */
++static void
++status_bar_to_its_height(id bar)
++{
++	CGRect was = ((CGRect (*)(id, SEL))objc_msgSend)(bar, sel_registerName("frame"));
++	CGSize own = ((CGSize (*)(id, SEL))objc_msgSend)(bar, sel_registerName("intrinsicContentSize"));
++	unsigned long mask = ((unsigned long (*)(id, SEL))objc_msgSend)(bar, sel_registerName("autoresizingMask"));
++
++	if (own.height <= 0 || own.height >= was.size.height) {
++		say("hakios: the status bar %.0fx%.0f (mask %#lx), its own height %.1f: left as it is\n", was.size.width,
++		    was.size.height, mask, own.height);
++		return;
++	}
++	((void (*)(id, SEL, unsigned long))objc_msgSend)(bar, sel_registerName("setAutoresizingMask:"), 2 /* width */);
++	((void (*)(id, SEL, CGRect))objc_msgSend)(bar, sel_registerName("setFrame:"),
++	    (CGRect){{0, 0}, {was.size.width, own.height}});
++	say("hakios: the status bar was %.0fx%.0f (mask %#lx), now %.0fx%.1f: touches below it reach the home screen\n",
++	    was.size.width, was.size.height, mask, was.size.width, own.height);
++}
++
+ static void
+ status_bar_scene_connected(id self, SEL selector, id scene)
+ {
+@@ -786,7 +811,42 @@ status_bar_scene_connected(id self, SEL selector, id scene)
+ 		CFRelease(bar);
+ 		say("hakios: the status bar given again, with its window's scene: its window turns (%s)\n",
+ 		    ((id (*)(id, SEL))objc_msgSend)(self, root) != NULL ? "a root view controller" : "STILL none");
++		status_bar_to_its_height(bar);
++	}
++}
++
++/* ponytail: DIAGNOSTIC, boot-arg sb_hitlog=1: what in the status bar window takes a touch (20.12: UIKit gave every
++ * touch on the home screen to SBStatusBarWindow). 40 lines at most. */
++static bool boot_arg_is_set(const char *word);
++static id (*original_status_bar_hit_test)(id self, SEL selector, CGPoint point, id event);
++
++static id
++status_bar_hit_test(id self, SEL selector, CGPoint point, id event)
++{
++	static int on = -1;
++	static unsigned told;
++	id hit = original_status_bar_hit_test(self, selector, point, event);
++
++	if (on < 0) {
++		on = boot_arg_is_set("sb_hitlog=1");
++	}
++	if (on && hit != NULL && event != NULL && told < 40) {
++		SEL bounds = sel_registerName("bounds"), frame = sel_registerName("frame"), up = sel_registerName("superview");
++		CGRect b = ((CGRect (*)(id, SEL))objc_msgSend)(self, bounds);
++		CGRect f = ((CGRect (*)(id, SEL, CGRect, id))objc_msgSend)(hit, sel_registerName("convertRect:toView:"),
++		    ((CGRect (*)(id, SEL))objc_msgSend)(hit, bounds), self);
++		id above = ((id (*)(id, SEL))objc_msgSend)(hit, up);
++		id bar = ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("statusBar"));
++		CGRect bf = bar ? ((CGRect (*)(id, SEL))objc_msgSend)(bar, frame) : (CGRect){{0, 0}, {0, 0}};
++
++		told++;
++		say("hakios: sb_hitlog: at %.1f,%.1f of %.0fx%.0f: %s (in %s) at %.1f,%.1f %.1fx%.1f, interaction %d; bar %s "
++		    "at %.1f,%.1f %.1fx%.1f\n", point.x, point.y, b.size.width, b.size.height, object_getClassName(hit),
++		    above ? object_getClassName(above) : "-", f.origin.x, f.origin.y, f.size.width, f.size.height,
++		    ((BOOL (*)(id, SEL))objc_msgSend)(hit, sel_registerName("isUserInteractionEnabled")),
++		    bar ? object_getClassName(bar) : "none", bf.origin.x, bf.origin.y, bf.size.width, bf.size.height);
+ 	}
++	return hit;
+ }
+ 
+ /*
+@@ -2137,6 +2197,8 @@ hakios_springboard_init(void)
+ 	    (IMP)switcher_wallpaper_overlay, (IMP *)&original_switcher_wallpaper_overlay);
+ 	replace_method("SBStatusBarWindow", "windowSceneDidConnect:", 0x225717a64UL /* 24B91020 */,
+ 	    (IMP)status_bar_scene_connected, (IMP *)&original_status_bar_scene_connected);
++	replace_method("SBStatusBarWindow", "hitTest:withEvent:", 0x22500ea08UL /* 24B91020 */, (IMP)status_bar_hit_test,
++	    (IMP *)&original_status_bar_hit_test);
+ 	if (replace_method("SpringBoard", "_notePipelineManagerChangedInterfaceOrientation:onWindowScene:duration:force:logMessage:",
+ 	    0x2251c277cUL /* 24B91020 */, (IMP)note_interface_orientation, (IMP *)&original_note_interface_orientation)) {
+ 		replace_method("SBFDisplayContentModeResolver", "_startResolvingContentModeOfDisplay:", 0x1bb41ac1cUL /* 24B91020 */,

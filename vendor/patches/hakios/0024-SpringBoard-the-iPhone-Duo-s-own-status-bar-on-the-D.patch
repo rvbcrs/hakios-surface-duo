@@ -1,0 +1,100 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: rvbcrs <11782065+rvbcrs@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 12:03:55 +0100
+Subject: [PATCH 24/48] SpringBoard: the iPhone Duo's own status bar on the
+ Duo's screen
+
+SystemStatusUI picks the status bar's look from the screen, not the
+model: AxisAlignableSplit2007 and 2853_VM (the iPhone Duo's inner
+display upright and turned) are taken for a screen whose native width
+is their nativeDisplayWidth and whose cutout is their notchSize, at
+scale 3. The Surface Duo's screen has the same points at scale 2
+(1338x1902 pixels) and the sensor island's cutout, so none fitted and
+DynamicSplitSmallIsland drew an iPhone's bar along the top.
+
+The two classes are given this screen's width, its scale as their
+reference scale (else the bar is drawn 3/2 as large) and its cutout as
+their notch. The clock now sits at the edge above the round battery
+gauge, as on the iPhone Duo.
+---
+ userland/userland/src/inject_sb.c | 60 +++++++++++++++++++++++++++++++
+ 1 file changed, 60 insertions(+)
+
+diff --git a/userland/userland/src/inject_sb.c b/userland/userland/src/inject_sb.c
+index 56ed4643..8978e154 100644
+--- a/userland/userland/src/inject_sb.c
++++ b/userland/userland/src/inject_sb.c
+@@ -1954,6 +1954,65 @@ status_bar_wrapper_layout(id self, SEL selector)
+ 	original_status_bar_wrapper_layout(self, selector);
+ }
+ 
++/*
++ * THE IPHONE DUO'S OWN STATUS BAR: the clock above a round battery gauge with the Wi-Fi glyph in it, at the inner
++ * display's edge (SystemStatusUI 24B91020, as the iPhone Duo simulator of iOS 27.3 draws it). Split's providers try
++ * STUIStatusBarVisualProvider_AxisAlignableSplit's subclasses first, and one is taken for a screen whose native width
++ * is its nativeDisplayWidth and whose camera cutout (-[UIScreen _exclusionArea]) is its notchSize in pixels:
++ * AxisAlignableSplit2007 and 2853_VM, the inner display's width upright and turned, at scale 3. This screen has the
++ * same 669x951 points at scale 2 (1338x1902 pixels) and the iPhone Duo's sensor island, 125.3x36.7 pixels here, so
++ * none fitted and DynamicSplitSmallIsland drew an iPhone's bar (21.12). The two are given this screen's numbers:
++ * their widths at its scale, its scale as theirs (else the bar is drawn 3/2 as large: +[STUIStatusBar
++ * _effectiveScaleForVisualProviderClass:targetScreen:]), and its cutout as their notch.
++ */
++static double
++main_screen_scale(void)
++{
++	id screen = ((id (*)(id, SEL))objc_msgSend)((id)objc_getClass("UIScreen"), sel_registerName("mainScreen"));
++	double scale = screen ? ((double (*)(id, SEL))objc_msgSend)(screen, sel_registerName("nativeScale")) : 0;
++
++	return scale > 0 ? scale : 3;
++}
++
++static double duo_width_2007(__unused id self, __unused SEL selector) { return 2007 * main_screen_scale() / 3; }
++static double duo_width_2853(__unused id self, __unused SEL selector) { return 2853 * main_screen_scale() / 3; }
++static double duo_reference_scale(__unused id self, __unused SEL selector) { return main_screen_scale(); }
++static CGSize
++duo_notch(__unused id self, __unused SEL selector)
++{
++	id screen = ((id (*)(id, SEL))objc_msgSend)((id)objc_getClass("UIScreen"), sel_registerName("mainScreen"));
++	SEL area = sel_registerName("_exclusionArea");
++	id cutout = screen && class_respondsToSelector(object_getClass(screen), area) ? ((id (*)(id, SEL))objc_msgSend)(screen,
++	    area) : NULL;
++
++	return cutout ? ((CGRect (*)(id, SEL))objc_msgSend)(cutout, sel_registerName("rect")).size : (CGSize){ 0, 0 };
++}
++
++static void
++duo_status_bar(void)
++{
++	static const struct {
++		const char *name;
++		uintptr_t width, scale;
++		IMP width_now;
++	} fits[] = {
++		{ "STUIStatusBarVisualProvider_AxisAlignableSplit2007", 0x224801b9cUL, 0x224801b94UL, (IMP)duo_width_2007 },
++		{ "STUIStatusBarVisualProvider_AxisAlignableSplit2853_VM", 0x224801b68UL, 0x224801b74UL, (IMP)duo_width_2853 },
++	};
++
++	for (unsigned i = 0; i < sizeof(fits) / sizeof(fits[0]); i++) {
++		Class cls = objc_getClass(fits[i].name);
++
++		if (cls != NULL && replace_method_of_kind('+', fits[i].name, "nativeDisplayWidth", fits[i].width, fits[i].width_now,
++		    NULL) && replace_method_of_kind('+', fits[i].name, "referenceScreenScale", fits[i].scale,
++		    (IMP)duo_reference_scale, NULL)) {
++			/* (its notchSize is inherited: added to it alone, not changed for every provider that shares it) */
++			class_addMethod(object_getClass((id)cls), sel_registerName("notchSize"), (IMP)duo_notch, "{CGSize=dd}16@0:8");
++			say("hakios: the status bar: %s given this screen's width, scale and cutout\n", fits[i].name);
++		}
++	}
++}
++
+ static void
+ status_bar_scene_connected(id self, SEL selector, id scene)
+ {
+@@ -2241,6 +2300,7 @@ hakios_springboard_init(void)
+ 	    (IMP)status_bar_scene_connected, (IMP *)&original_status_bar_scene_connected);
+ 	replace_method("STUIStatusBar_Wrapper", "layoutSubviews", 0x2247dd8b8UL /* SystemStatusUI 24B91020 */,
+ 	    (IMP)status_bar_wrapper_layout, (IMP *)&original_status_bar_wrapper_layout);
++	duo_status_bar();
+ 	replace_method("SBStatusBarWindow", "hitTest:withEvent:", 0x22500ea08UL /* 24B91020 */, (IMP)status_bar_hit_test,
+ 	    (IMP *)&original_status_bar_hit_test);
+ 	if (boot_arg_is_set("sb_hitlog=1")) {

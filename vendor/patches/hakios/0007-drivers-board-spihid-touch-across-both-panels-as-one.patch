@@ -1,0 +1,64 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: rvbcrs <11782065+rvbcrs@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 21:54:59 +0100
+Subject: [PATCH 07/48] drivers/board/spihid: touch across both panels as one
+ picture (touch_span=1)
+
+With touch_span=1 the two panels are one screen: the left panel's range, the
+hinge (touch_span_gap units), then the right panel's, scaled from
+touch_span_from to touch_span_to onto the picture. On the Duo the left panel is
+the controller's panel 1 (measured 2026-12-19).
+---
+ drivers/board/spihid.c | 25 +++++++++++++++++++++++--
+ 1 file changed, 23 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/board/spihid.c b/drivers/board/spihid.c
+index 8f69ba5c..28e6aeb7 100644
+--- a/drivers/board/spihid.c
++++ b/drivers/board/spihid.c
+@@ -200,6 +200,14 @@ static uint32_t input_register = SPIHID_DEFAULT_INPUT_REGISTER;
+ static uint32_t flip, trace;
+ /* the part of the controller's range the picture covers: the board's (coordinates-min, coordinates), or all of it */
+ static uint32_t first_x, first_y, panel_x = SPIHID_COORDINATE_MAX, panel_y = SPIHID_COORDINATE_MAX;
++/*
++ * touch_span=1: the two panels are one screen showing one picture across both (not a mirror). Across, the left
++ * panel's range (0 to 32767), then the hinge between them, touch_span_gap=N units of a panel's range wide, then
++ * the right panel's (the left is the controller's panel 1: on the Duo, 2026-12-19, a tap left of the hinge came as
++ * panel 1); the picture is from touch_span_from=N to touch_span_to=N of that (by default all of it),
++ * and a panel's whole height. The board's coordinates are a mirror's and are not used then.
++ */
++static uint32_t span, span_gap, span_from, span_to;
+ static struct { bool down; uint32_t x, y; } contact[SPIHID_PANELS];
+ static struct { uint32_t polls, reports, touches, transfers_failed, resets; } seen;
+ 
+@@ -325,8 +333,13 @@ spihid_report(const struct spihid_touch *touch)
+ 		}
+ 		return;
+ 	}
+-	x = spihid_scale(touch->x, first_x, panel_x);
+-	y = spihid_scale(touch->y, first_y, panel_y);
++	if (span) {
++		x = spihid_scale(touch->x + (1 - id) * (SPIHID_COORDINATE_MAX + 1 + span_gap), span_from, span_to);
++		y = spihid_scale(touch->y, 0, SPIHID_COORDINATE_MAX);
++	} else {
++		x = spihid_scale(touch->x, first_x, panel_x);
++		y = spihid_scale(touch->y, first_y, panel_y);
++	}
+ 	if (flip & 1) { x = 65535 - x; }
+ 	if (flip & 2) { y = 65535 - y; }
+ 	if (trace && seen.touches < 40) {
+@@ -645,6 +658,14 @@ hakios_spihid_init(void)
+ 	 * spihid_trace=1: the first 40 touches' positions as the controller gives them, in the log.
+ 	 */
+ 	PE_parse_boot_argn("touch_flip", &flip, sizeof(flip));
++	PE_parse_boot_argn("touch_span", &span, sizeof(span));
++	PE_parse_boot_argn("touch_span_gap", &span_gap, sizeof(span_gap));
++	span_to = 2 * (SPIHID_COORDINATE_MAX + 1) + span_gap - 1;
++	PE_parse_boot_argn("touch_span_from", &span_from, sizeof(span_from));
++	PE_parse_boot_argn("touch_span_to", &span_to, sizeof(span_to));
++	if (span_gap > SPIHID_COORDINATE_MAX || span_to <= span_from) {
++		span = 0;       /* (not a span that can be: the mirror's mapping) */
++	}
+ 	PE_parse_boot_argn("spihid_trace", &trace, sizeof(trace));
+ 	if (kernel_thread_start(spihid_thread, NULL, &thread) == KERN_SUCCESS) {
+ 		thread_deallocate(thread);

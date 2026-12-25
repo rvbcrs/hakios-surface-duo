@@ -1,0 +1,17 @@
+/build/
+/.cache/
+/inputs/
+__pycache__/
+*.pyc
+.DS_Store
+/.agents
+/.codex-plugins
+/.claude/settings.local.json
+/.superpowers/
+
+# What ./duo makes and saves: iOS, and the partitions, serial numbers and logs of one phone
+/out/
+/backup/
+/logs/
+/.venv/
+/twrp_duo_*.img

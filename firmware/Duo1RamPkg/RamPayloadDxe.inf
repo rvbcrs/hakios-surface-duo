@@ -1,0 +1,27 @@
+[Defines]
+  INF_VERSION = 0x00010019
+  BASE_NAME = Duo1RamPayload
+  FILE_GUID = dc54191a-410c-4f1c-8ea4-966f9c5f4267
+  MODULE_TYPE = DXE_DRIVER
+  VERSION_STRING = 1.0
+  ENTRY_POINT = RamPayloadEntry
+[Sources]
+  RamPayloadDxe.c
+  RamPayloadCore.c
+  RamPayloadLzma.c
+  fdt.c
+[Packages]
+  MdePkg/MdePkg.dec
+[LibraryClasses]
+  BaseLib
+  BaseMemoryLib
+  HobLib
+  MemoryAllocationLib
+  UefiBootServicesTableLib
+  UefiDriverEntryPoint
+[Guids]
+  gEfiFileInfoGuid
+[Protocols]
+  gEfiSimpleFileSystemProtocolGuid
+[Depex]
+  TRUE

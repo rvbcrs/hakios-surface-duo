@@ -1,0 +1,40 @@
+# Source components; deliberately no physical disk or filesystem driver.
+AndromedaPkg/PrePi/PeiUniCore.inf
+MdeModulePkg/Core/Dxe/DxeMain.inf
+MdeModulePkg/Universal/PCD/Dxe/Pcd.inf
+MdeModulePkg/Core/RuntimeDxe/RuntimeDxe.inf
+ArmPkg/Drivers/CpuDxe/CpuDxe.inf
+ArmPkg/Drivers/ArmGicDxe/ArmGicDxe.inf
+ArmPkg/Drivers/TimerDxe/TimerDxe.inf
+EmbeddedPkg/MetronomeDxe/MetronomeDxe.inf
+EmbeddedPkg/EmbeddedMonotonicCounter/EmbeddedMonotonicCounter.inf
+EmbeddedPkg/RealTimeClockRuntimeDxe/RealTimeClockRuntimeDxe.inf
+MdeModulePkg/Universal/DevicePathDxe/DevicePathDxe.inf
+MdeModulePkg/Universal/SecurityStubDxe/SecurityStubDxe.inf
+MdeModulePkg/Universal/Variable/RuntimeDxe/VariableRuntimeDxe.inf
+MdeModulePkg/Universal/WatchdogTimerDxe/WatchdogTimer.inf
+MdeModulePkg/Universal/ResetSystemRuntimeDxe/ResetSystemRuntimeDxe.inf
+# Required architectural protocol, with capsule updates disabled and null CapsuleLib.
+MdeModulePkg/Universal/CapsuleRuntimeDxe/CapsuleRuntimeDxe.inf
+Duo1RamPkg/Diagnostics.inf
+# Duo 1 firmware protocols needed by its display driver.
+Epsilon/BOOT.XF.3.0-00527-SM8150LZB-1/QcomPkg/Drivers/EnvDxe/EnvDxe.inf
+Epsilon/BOOT.XF.3.0-00527-SM8150LZB-1/QcomPkg/Drivers/SmemDxe/SmemDxe.inf
+QcomPkg/PatchedBinaries/DALSYSDxe.inf
+Epsilon/BOOT.XF.3.0-00527-SM8150LZB-1/QcomPkg/Drivers/HWIODxe/HWIODxe.inf
+Epsilon/BOOT.XF.3.0-00527-SM8150LZB-1/QcomPkg/Drivers/ChipInfoDxe/ChipInfoDxe.inf
+Epsilon/BOOT.XF.3.0-00527-SM8150LZB-1/QcomPkg/Drivers/PlatformInfoDxe/PlatformInfoDxe.inf
+Epsilon/BOOT.XF.3.0-00527-SM8150LZB-1/QcomPkg/Drivers/HALIOMMUDxe/HALIOMMUDxe.inf
+Duo1RamPkg/ULogRam.inf
+Epsilon/BOOT.XF.3.0-00527-SM8150LZB-1/QcomPkg/Drivers/CmdDbDxe/CmdDbDxe.inf
+Epsilon/BOOT.XF.3.0-00527-SM8150LZB-1/QcomPkg/Drivers/NpaDxe/NpaDxe.inf
+Epsilon/BOOT.XF.3.0-00527-SM8150LZB-1/QcomPkg/Drivers/RpmhDxe/RpmhDxe.inf
+Epsilon/BOOT.XF.3.0-00527-SM8150LZB-1/QcomPkg/Drivers/PdcDxe/PdcDxe.inf
+Epsilon/BOOT.XF.3.0-00527-SM8150LZB-1/QcomPkg/Drivers/ClockDxe/ClockDxe.inf
+Cambria/BOOT.XF.3.0.1-00243-SC8180XWZB-2/QcomPkg/Drivers/ShmBridgeDxe/ShmBridgeDxe.inf
+Epsilon/BOOT.XF.3.0-00527-SM8150LZB-1/QcomPkg/Drivers/TzDxe/ScmDxeLA.inf
+Epsilon/BOOT.XF.3.0-00527-SM8150LZB-1/QcomPkg/Drivers/TLMMDxe/TLMMDxe.inf
+Epsilon/BOOT.XF.3.0-00527-SM8150LZB-1/QcomPkg/Drivers/SPMIDxe/SPMIDxe.inf
+Epsilon/BOOT.XF.3.0-00527-SM8150LZB-1/QcomPkg/Drivers/PmicDxe/PmicDxeLa.inf
+Epsilon/BOOT.XF.3.0-00527-SM8150LZB-1/QcomPkg/Drivers/I2CDxe/I2CDxe.inf
+QcomPkg/PatchedBinaries/DisplayDxe.inf

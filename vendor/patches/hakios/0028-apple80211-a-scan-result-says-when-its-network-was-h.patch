@@ -1,0 +1,55 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: rvbcrs <11782065+rvbcrs@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 22:17:55 +0100
+Subject: [PATCH 28/48] apple80211: a scan result says when its network was
+ heard, for auto-join
+
+Darwin 27's scan result is 2280 bytes (0x8e8), and IO80211's
+__addScanResultToList (27.2) takes its TIMESTAMP from 0x8d0, past the
+16.5 layout of 1164 bytes the driver fills. Left 0, CoreWiFi, which takes a
+network's age as clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) less that
+timestamp, found every network as old as the boot ("Filtering based on
+maxAge ... age=189855ms (0)"): wifid never saw a known network nearby, and
+only a join from Settings brought Wi-Fi back after a restart.
+
+When the caller's buffer has room for it, the driver now writes when the
+network was heard there, in nanoseconds of the continuous clock. On the
+phone, with the data volume kept: wifid joined the last network it had
+joined by itself, 18 s after it started.
+---
+ drivers/board/apple80211.c | 15 +++++++++++++++
+ 1 file changed, 15 insertions(+)
+
+diff --git a/drivers/board/apple80211.c b/drivers/board/apple80211.c
+index fff7966d..dc75d125 100644
+--- a/drivers/board/apple80211.c
++++ b/drivers/board/apple80211.c
+@@ -162,6 +162,8 @@ struct apple80211_scan_result {
+ 	uint8_t elements[1024];
+ };
+ 
++#define SCAN_RESULT27_TIMESTAMP 0x8d0     /* Darwin 27: past the 16.5 layout above (give_network) */
++
+ /* ASSOCIATE (20): 592 bytes; of what follows the key (the RSN element wifid built, flags) nothing is used */
+ struct apple80211_assoc {
+ 	uint32_t version;
+@@ -404,6 +406,19 @@ give_network(const struct apple80211req *request, const struct hakios_sta_bss *b
+ 	}
+ 	error = give(request, result, sizeof(*result));
+ 	kfree_data(result, sizeof(*result));
++	/*
++	 * Darwin 27's result is 2280 bytes, and IO80211 (__addScanResultToList, 27.2) takes its TIMESTAMP from 0x8d0: when
++	 * the network was heard, in nanoseconds of the continuous clock (CoreWiFi subtracts seconds times 10^9 from it).
++	 * Left 0, CoreWiFi took every network for as old as the boot ("Filtering based on maxAge ... age=189855ms (0)") and
++	 * auto-join never saw a known network nearby: only a tap in Settings joined one.
++	 */
++	if (error == 0 && request->req_len >= SCAN_RESULT27_TIMESTAMP + sizeof(uint64_t)) {
++		uint64_t now, heard;
++
++		absolutetime_to_nanoseconds(mach_continuous_time(), &now);
++		heard = now - (uint64_t)bss->age_ms * NSEC_PER_MSEC;
++		error = copyout(&heard, request->req_data + SCAN_RESULT27_TIMESTAMP, sizeof(heard));
++	}
+ 	return error;
+ }
+ 

@@ -1,0 +1,126 @@
+/dts-v1/;
+
+// sm8150. Started by tools/boards.py new from epsilon-merged.dts.
+// What every board with this SoC shares: where its blocks are (Documentation/porting.md).
+/ {
+	name = "sm8150";
+	description = "Qualcomm Snapdragon 855 (SM8150 v2)";
+
+	// The clocks the display block's registers need before they can be read: for a "dcs" backlight and
+	// the feature "display-scan". The addresses are in the tree; the offsets are not -- they are in Linux's
+	// clock drivers for the SoC (gcc-sm8150-v2.c, dispcc-sm8150-v2.c).
+	clocks {
+		gcc = <0x00100000>;             // qcom,gcc (qcom,gcc-sm8150-v2), reg "cc_base"
+		gcc-disp-ahb-cbcr = <0xb00c>;   // gcc_disp_ahb_clk: its .halt_reg (Linux gcc-sm8150.c; notes/sources.md)
+		dispcc = <0x0af00000>;          // qcom,dispcc (qcom,dispcc-sm8150-v2), reg "cc_base"
+		dispcc-mdss-gdscr = <0x3000>;   // mdss_gdsc: its .gdscr (Linux dispcc-sm8250.c, also qcom,sm8150-dispcc)
+		dispcc-mdss-ahb-cbcr = <0x2080>; // disp_cc_mdss_ahb_clk
+		dispcc-mdss-pclk0-cbcr = <0x2004>; // disp_cc_mdss_pclk0_clk  } only looked at, by display_probe=1
+		dispcc-mdss-mdp-cbcr = <0x200c>; // disp_cc_mdss_mdp_clk    }
+	};
+
+	display {
+		dsi0 = <0x0ae94000>;            // the first DSI controller (cell-index 0), reg "dsi_ctrl"
+	};
+
+	// The SoC's own pins (TLMM), for the part drivers that drive them: the touch controllers', the speaker
+	// amplifier's, the haptic motor's, the cameras'.
+	pins {
+		tlmm = <0x03d00000>;            // GPIO 0's registers: in the south tile (the vendor tree gives one block at
+		                                // 0x3000000, which is not where the pins are; notes/sources.md)
+		tile-bases = <0x03100000 0x03500000 0x03900000 0x03d00000>;     // west, east, north, south (Linux
+		                                // sm8150.dtsi: the tlmm node's reg and reg-names)
+		pin-tiles = <
+			3 3 3 3 3 3 3 3 2 2 2 2 2 2 2 2 2 2 2 2 2 1 1 1 1
+			1 1 1 1 1 1 2 2 2 2 2 2 2 3 2 2 2 2 1 1 1 1 1 1 1
+			1 3 3 3 3 3 3 3 3 3 3 3 3 3 3 3 3 3 3 3 3 3 3 3 3
+			3 3 3 3 3 3 3 3 2 2 2 2 1 2 2 2 2 2 2 2 2 2 2 3 3
+			3 3 2 2 2 0 0 0 0 0 0 0 0 0 3 3 3 3 3 3 3 3 3 3 3
+			0 3 3 3 3 3 3 3 3 3 3 3 3 3 3 3 3 3 3 3 3 3 3 3 3
+			3 3 3 3 3 0 0 0 0 0 0 0 0 0 0 0 0 0 0 2 2 2 2 2 2
+		>;                              // GPIO 0 to 174: the tile of each (Linux pinctrl-sm8150.c, PINGROUP(n, TILE))
+	};
+
+	// The PMIC arbiter (qcom,spmi-pmic-arb), by its reg-names: for the features "buttons-pmic",
+	// "torch-pm8350c" and "camera-sm7325".
+	spmi {
+		core = <0x0c440000>;            // "core"
+		cnfg = <0x0c40a000>;            // "cnfg"
+		observer = <0x0e600000>;        // "obsrvr": reads
+		ee = <0>;                       // qcom,ee; optional, 0 if left out
+		channels = <0x0c600000>;        // "chnls": writes; optional, needed only by the drivers that write to a PMIC
+	};
+
+	// RPMh, for the feature "gpu-a660": the GPU's supply rails are looked up in the boot loader's command
+	// database. This tree has no reserved-memory node for it, only qcom,cmd-db@c3f000c, a locator in the AOP's
+	// message RAM: its two words, read on the phone on 2026-12-19, are 0x85f20000 and 0x1148 (address, bytes used).
+	rpmh {
+		cmd-db = <0x85f20000>;          // the locator's first word
+		cmd-db-size = <0x20000>;        // the region the locator's database lies in (0x1148 bytes of it used)
+		rsc = <0x18220000>;             // apps_rsc's reg "drv-2" (Linux sm8150.dtsi, qcom,drv-id = <2>)
+		tcs-offset = <0xd00>;           // its qcom,tcs-offset
+	};
+
+	// The way to the SoC's other processors, for the feature "slpi-sm8150". The modem's driver has the same numbers of its
+	// own (board/mpss.c), and brought the modem up with them on the phone on 2026-12-21.
+	ipc {
+		aoss = <0x0c300000>;            // the always-on processor's mailbox (qcom,qmp-aop, reg "msgram")
+		apcs = <0x17c00000>;            // this SoC has no IPCC: qcom,sm8150-apss-shared (apcs_glb; offset 0xc)
+		smem = <0x86000000>;            // the memory they share: smem_region
+		smem-size = <0x200000>;
+		smem-lock = <0x01f43000>;       // the lock on it: tcsr_mutex (0x1f40000) + 3 x 0x1000
+	};
+
+	// The Adreno 640's blocks, for the feature "gpu-a660" (board.dts gpu { }: the chip id says 640). From
+	// qcom,kgsl-3d0@2C00000 and qcom,gmu@2c6a000 of epsilon-merged.dts, and Linux's sm8150.dtsi.
+	adreno {
+		gpu = <0x02c00000>;             // qcom,kgsl-3d0, reg "kgsl_3d0_reg_memory"
+		gmu = <0x02c6a000>;             // qcom,gmu, reg "kgsl_gmu_reg"
+		gpucc = <0x02c90000>;           // qcom,gpucc (gpucc-sm8150)
+		cx-misc = <0x02c9e000>;         // ponytail: not in this tree (the A640 has no "cx-misc" region); the
+		                                // driver reads it only on an A660, but the SoC file needs a value
+		rscc = <0x02c8d000>;            // the GMU's RSC: 0x23000 into the GMU's block, as Linux has it for an A640
+		smmu = <0x02ca0000>;            // kgsl-smmu
+		pdc = <0x0b290000>;             // qcom,gmu, reg "kgsl_gmu_pdc_cfg"
+		qfprom = <0x00780000>;          // qcom,kgsl-3d0, reg "qfprom_memory"
+	};
+
+	// The SMMU in front of the SoC's devices (apps_smmu, an Arm MMU-500), for the feature "wifi-wcn3990": the
+	// radio's stream (Linux sm8150.dtsi: apps_smmu reg, and wifi@18800000 iommus = <&apps_smmu 0x0640 0x1>).
+	smmu {
+		apps = <0x15000000>;
+		wifi-stream = <0x640 0x1>;
+	};
+
+	// Temperature, for a board's thermal { }.
+	thermal {
+		tsens = <0x0c263000 0x0c265000>; // the TSENS controllers (at most eight), reg "tsens_tm_physical"
+	};
+
+	// The cores' frequency hardware, for the feature "cpufreq-epss" and the board's thermal { }: the OSM's firmware.
+	// The vendor tree has no qcom,cpufreq-hw node (its kernel is 4.14): the blocks are qcom,cpucc's
+	// (qcom,clk-cpu-osm) reg "osm_pwrcl_base", "osm_perfcl_base" and "osm_perfpcl_base", 0x1400 each; they are
+	// where Linux's sm8150.dtsi has its cpufreq-hw "freq-domain0" to 2. The boot loader leaves each group at a
+	// modest frequency: nothing is faster until cpufreq=1 asks.
+	cpufreq {
+		block = "osm";
+		epss = <0x18323000>;            // the small cores' ("osm_pwrcl_base")
+		epss-domain-size = <0x1400>;
+		domains = <0x18323000 0x18325800 0x18327800>; // small, big, biggest: not one size apart
+		domain-cores = <4 3 1>;         // cores 0 to 3 (A55), 4 to 6 (A76), 7 (A76 prime)
+	};
+
+	// What the loader (arch/arm64/boot/) tells the kernel of the machine, for boards with a loader { } section.
+	platform {
+		io-base = <0x00100000>;         // one window over the SoC's peripherals, from GCC (0x00100000) on: QUP0 SE7
+		io-size = <0x3ff00000>;         // (0x0089c000), the pins' tiles (to 0x03ffffff), display, SPMI, GIC: up to 0x40000000
+		gic-dist = <0x17a00000>;        // the arm,gic-v3 node's reg: its first entry
+		gic-redist = <0x17a60000>;      // ... its second
+		ufs = <0x01d84000>;             // optional: the UFS host controller (the ufshc node's reg "ufs_mem"), for the
+		                                // loader's and the kernel's own requests to the storage (ufs_native=)
+		psci = "smc";                   // the psci node's method: "smc" or "hvc"
+		cores = <8>;                    // the cpu@ nodes
+		core-shift = <8>;               // where the core's number is in its reg: 8 for 0x000, 0x100 ..., 0 for 0, 1 ...
+		small-cores = <0xf>;            // optional: a bit for each core of the lowest capacity-dmips-mhz
+	};
+};

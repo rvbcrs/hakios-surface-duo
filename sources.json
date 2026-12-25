@@ -1,0 +1,122 @@
+{
+  "kit_ipsw": {
+    "url": "https://updates.cdn-apple.com/2026FallFCS/8d0335dc-f553-4d16-b07b-28951fde8f9e/iPhone19,4_27.2_24B91020_Restore.ipsw",
+    "bytes": 13445574515,
+    "sha256": "3ead7e3d80ca594ee37accc5ad38e6764fd5dca24aa696fe5916909bce085a59",
+    "note": "iPhone Duo (V68AP), iOS 27.2 24B91020: what the kit makes the system from. Fetched from Apple by each user, never committed or passed on. The SHA-256 is of the whole file as Apple served it on 2026-12-23."
+  },
+  "kit_twrp": {
+    "file": "twrp_duo_011.img",
+    "url": "https://xdaforums.com/t/recovery-12l-11-unofficial-twrp-for-the-microsoft-surface-duo.4436237/",
+    "bytes": 70901760,
+    "sha256": "54b321d602516185e573334b596ec686292828be16973a19de95bb13a5ec59de",
+    "note": "JengaMasterG's unofficial TWRP 0.1.1 for the Surface Duo 1, started from RAM only: the one every installation of this port was done with. The user downloads it; it is not passed on."
+  },
+  "sm8150_gpu_reference": {
+    "url": "https://github.com/zzweiqing/UniXNU-nabu",
+    "commit": "54b4f98457f8e9e232cc0a077c20d08d0b2f0ac9",
+    "upstream": "https://github.com/RigoLigoRLC/unixnu-adreno6xx",
+    "upstream_commit": "83a0453e981567a30cecd6486bdb8b3b33d64683",
+    "licenses": [
+      "MIT",
+      "GPL-2.0-only (per-file SPDX)"
+    ],
+    "note": "Pinned SM8150/A640 core with a separate Duo resource provider. The opt-in iOS26 Metal/startup profile reuses zeta class discovery and an owner-built Metal2/Turnip runtime. Nabu iOS17 accelerator bindings, ESP logging and board scanout imports are excluded. Every physical GPU result is recorded separately; the default diagnostic remains GPU-free.",
+    "firmware": {
+      "ota_url": "https://android.googleapis.com/packages/ota-api/package/7f70ec21eea94137235e0825a58dd97eda45267d.zip",
+      "android_build": "2022.902.48",
+      "ota_bytes": 2631024824,
+      "ota_sha256": "570fe31b706c2f1c42fa49201a82050f9e937f72aa5a22e46f0f3c440fce99a0",
+      "vendor_bytes": 723410944,
+      "vendor_sha256": "d4f6bfb643aeeb9acc35c8a2d20a445c6a20cac8bc076a2512c7e04ddbd2386c",
+      "metadata_sha256_base64": "KGstos+jNW3HGy0tFRwVwvCKL26IQ2OASGcm3sjw3jg=",
+      "files": {
+        "a630_sqe.fw": {
+          "bytes": 32136,
+          "sha256": "36298bd53ea3666413d288a3a3f5266f67fcb6db038a0a481af5869d1c17859c"
+        },
+        "a640_gmu.bin": {
+          "bytes": 37680,
+          "sha256": "3ff0c02708bbe78641db887fa62f3a7f9337934d0c2ce0b961ef7c43172591d2"
+        },
+        "a640_zap.mdt": {
+          "bytes": 7116,
+          "sha256": "ee031ed45ebac32d4b19f6e1d67c1e4277adb74eb084daae57ba96bf5ad2dc7b"
+        },
+        "a640_zap.b02": {
+          "bytes": 1968,
+          "sha256": "e24a4f483b71ea19715910f01e1abf94280756df731cad05df48fd7714e34198"
+        }
+      },
+      "modem_files": {
+        "image/bdwlan.bin": {
+          "bytes": 26328,
+          "sha256": "68c9fe1fb01da8fc8c9c9cc163c70809b27c29c794e0b6282b07f0bf31c665de"
+        }
+      }
+    },
+    "runtime": {
+      "url": "https://github.com/UniXNU/UniXNU.git",
+      "commit": "cd2dd1bd0d79a441424f2bd014144bd719ba56f7",
+      "mesa_commit": "85fda3b36405bcaea8bffc64aa4f2651dc90770d",
+      "metal_commit": "baad47ca22b181bf0ef0d08412d3ed1f96945e16",
+      "translator_commit": "624bab3918de5b978e1101517abca2b4fa426565",
+      "rust_toolchain": "1.98.0",
+      "display_scanout": "nabu GPU final copy with retained source imports",
+      "hardware_qualified": false
+    }
+  },
+  "hakios": {
+    "url": "https://github.com/oosexgang/hakios-xnu-kernel",
+    "ref": "common",
+    "commit": "af2c28996adea7dabcc63fe323a8170e1e8b9dd3",
+    "note": "Active base since 2026-12-11: HakiOS kernel, loader, OpenDuet and Darwin 27 user space. Cloned into build/hakios; our changes are vendor/patches/hakios on branch duo1."
+  },
+  "hackios_uefi": {
+    "url": "https://github.com/oosexgang/xnu-uefi",
+    "ref": "v0.8.1",
+    "commit": "daed863ccb3b1de7637bb88dcaee3a34f7e33d87",
+    "asset": "Darwin-OpenCore-TWRP.zip",
+    "sha256": "3a5ced26f8ae98359681cf0674a2b84e029f3725a04e50285279e5be7d2e18cb",
+    "note": "OpenDuet and the loader. The Duo's UEFI image is made on the computer from the dump of 2026-12-18: opencore build DUMP, then opencore uefi EFI (docs/hakios-epsilon.md)."
+  },
+  "duo_firmware_reference": {
+    "url": "https://github.com/WOA-Project/mu_andromeda_platforms",
+    "commit": "a815d9895c508951a5e990b4685c001c4515f0cf",
+    "control_release": "https://github.com/WOA-Project/SurfaceDuo-Releases/releases/tag/2601.12",
+    "note": "Release-era WOA source with native early initialization, NULL serial, RAM variables and audited RAM-only vendor logging; diagnostic build excludes physical storage.",
+    "control_archive_sha256": "4cb5b4d053435244f7361b8131c690266cc6c52323ad4faaab42717e30c5b7ad"
+  },
+  "hakios_bringup_ipsw": {
+    "url": "https://updates.cdn-apple.com/2026FallFCS/22a2de9b-5ef9-44b7-9ace-62f861167fd8/iPhone12,1_27.2_24B119_Restore.ipsw",
+    "product": "iPhone12,1",
+    "device_class": "n104ap",
+    "version": "27.2",
+    "build": "24B119",
+    "bytes": 10977446442,
+    "sha256": "35cb92a648aa7ed8fa1c609f4f900bc6e51e339f4b7c2e3b66ecc39f5f23906a",
+    "temporary": true,
+    "note": "TEMPORARY BRING-UP IDENTITY for the HakiOS port (owner decision 2026-12-11). The project identity remains iPhone19,4 / V68AP (ios_restore). Catalog SHA-256; verify after download. Never committed."
+  },
+  "ios_restore": {
+    "url": "https://updates.cdn-apple.com/2026FallFCS/3f41a447-d8a6-48ae-83ae-056a64f57fd4/iPhone19%2C4_27.1_24A94425_Restore.ipsw",
+    "product": "iPhone19,4",
+    "version": "27.1",
+    "build": "24A94425",
+    "device_class": "v68ap",
+    "device_tree_sha256": "68d93514dc7e46b12c9d4d863e126a9311c8fd3674dc63aff01327e9048859b4",
+    "static_trust_cache_member": "Firmware/043-78069-414.dmg.aea.trustcache",
+    "static_trust_cache_bytes": 92713,
+    "static_trust_cache_crc32": "a999cd41",
+    "static_trust_cache_sha256": "ff162dca9ff3364c94160eff4e8b20a728262e7ba7ad89092af5ad8136355045",
+    "note": "BuildManifest identity and complete selected component ZIP CRCs checked locally; OS/SystemOS decrypted to APFS. No iOS filesystem installed on the phone.",
+    "restore_trust_cache": {
+      "member": "Firmware/094-72815-391.dmg.trustcache",
+      "bytes": 8209,
+      "sha256": "c8536ff6fcec7435f49e9f82dd612e20c966daa197ffe41813af85bf9771ec2e",
+      "sha384": "61624d39968b2d257ed1c1929052e5cce9c940b9781be045a56e99bb70f7355e1477d4b2198f51e2a4a10a39c52430f4",
+      "zip_crc32": "cef9733d",
+      "build_manifest_sha256": "2146d9d50d025548f9a7409c618671947112755c6155b66c5ea65ea6197194b2"
+    }
+  }
+}

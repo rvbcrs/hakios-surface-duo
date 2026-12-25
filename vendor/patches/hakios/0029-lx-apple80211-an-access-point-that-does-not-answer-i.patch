@@ -1,0 +1,178 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: rvbcrs <11782065+rvbcrs@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 23:38:24 +0100
+Subject: [PATCH 29/48] lx, apple80211: an access point that does not answer is
+ passed over
+
+Darwin asks for "any access point" of a network, so the driver chooses: the
+strongest of the last scan, and the join was over when that one did not
+answer. A scan that had missed the near one left two far ones at -79 dBm,
+and Settings said "unable to join network" until a later scan had it.
+
+The best one weaker than -70 dBm now has one more scan for that network
+before the choice. One that answers neither the authentication nor the
+association is passed over, at most four in one join, and the next best is
+tried; a BSSID that was asked for is still tried first.
+
+On the phone: the first access point, kept silent by a test build, was
+passed over; the second, at -84 dBm, did not answer the association by
+itself and was passed over too; the third, at -67 dBm, was joined.
+---
+ drivers/board/apple80211.c |  6 ++--
+ kernel/lx/src/lx_80211.c   | 61 ++++++++++++++++++++++++++++++++------
+ 2 files changed, 56 insertions(+), 11 deletions(-)
+
+diff --git a/drivers/board/apple80211.c b/drivers/board/apple80211.c
+index dc75d125..8293de2e 100644
+--- a/drivers/board/apple80211.c
++++ b/drivers/board/apple80211.c
+@@ -767,8 +767,10 @@ set_join(const struct apple80211req *request, char *said, size_t said_size)
+ 	if (error != 0) {
+ 		goto out;
+ 	}
+-	hakios_say("apple80211: a join (%u bytes): a name of %u bytes, authentication %#x/%#x, a key of %u bytes of kind %u\n",
+-	    request->req_len, asked->ssid_length, asked->auth_lower, asked->auth_upper, asked->key_length, asked->key_cipher);
++	hakios_say("apple80211: a join (%u bytes): a name of %u bytes, %s access point, authentication %#x/%#x, a key of %u bytes of "
++	    "kind %u\n", request->req_len, asked->ssid_length, asked->bssid[0] | asked->bssid[1] | asked->bssid[2] | asked->bssid[3] |
++	    asked->bssid[4] | asked->bssid[5] ? "a given" : "any", asked->auth_lower, asked->auth_upper, asked->key_length,
++	    asked->key_cipher);
+ 	/* (lengths and kinds only: the name, the access point and the key stay out of the log) */
+ 	snprintf(said, said_size, " (a join: a name of %u bytes, %s access point, authentication %#x/%#x, a key of %u bytes of kind %u)",
+ 	    asked->ssid_length, asked->bssid[0] | asked->bssid[1] | asked->bssid[2] | asked->bssid[3] | asked->bssid[4] |
+diff --git a/kernel/lx/src/lx_80211.c b/kernel/lx/src/lx_80211.c
+index 7b249215..62a36fa2 100644
+--- a/kernel/lx/src/lx_80211.c
++++ b/kernel/lx/src/lx_80211.c
+@@ -41,6 +41,8 @@
+ int linuxkpi_debug_80211;			/* (which of the headers' own remarks are printed: none) */
+ 
+ #define HEARD_MOST	128
++#define SILENT_MOST	4			/* access points of one name that a join may find silent before it gives up */
++#define SIGNAL_WEAK	(-70)			/* dBm: below it a join looks once more for a nearer access point first */
+ #define ELEMENTS_MOST	HAKIOS_STA_ELEMENTS_MOST
+ 
+ /* A network, as its beacons describe it. */
+@@ -94,6 +96,8 @@ struct lx_radio {
+ 	uint8_t want[32], want_length;		/* the name of the network that is wanted ... */
+ 	uint8_t want_bssid[6];			/* ... and, if not all zero, the access point of that name that is wanted */
+ 	bool target_fixed;			/* the join has chosen: heard() leaves `target` as it is */
++	uint8_t silent[SILENT_MOST][6];		/* access points that did not answer this join: it does not choose them again */
++	unsigned silent_count;
+ 	unsigned width;				/* MHz of the channel joined: 20, or with wifi_wide=1 what the access point offers */
+ 	struct lx_target target;		/* ... and the best of it */
+ 
+@@ -658,6 +662,18 @@ static const uint8_t wmm[4] = { 0x00, 0x50, 0xf2, 0x02 };	/* Microsoft's, which
+ 
+ /* ---- what the radio hears -------------------------------------------------------------------------- */
+ 
++/* May the join choose this access point: the one asked for, if one was, and none that has been silent to it? */
++static bool
++may_choose(const struct lx_radio *radio, const uint8_t *address)
++{
++	for (unsigned i = 0; i < radio->silent_count; i++) {
++		if (memcmp(radio->silent[i], address, ETH_ALEN) == 0) {
++			return (false);
++		}
++	}
++	return (is_zero_ether_addr(radio->want_bssid) || memcmp(radio->want_bssid, address, ETH_ALEN) == 0);
++}
++
+ /*
+  * A beacon or an answer to a probe (IEEE 802.11-2020, 9.3.3): after the 24 bytes every
+  * management frame begins with -- the sender's network is the third address -- a time stamp, the
+@@ -674,8 +690,7 @@ heard(struct lx_radio *radio, const uint8_t *frame, unsigned length, unsigned fr
+ 	lx_os_lock();
+ 	if (name != NULL && radio->want_length != 0 && name[1] == radio->want_length &&
+ 	    memcmp(name + 2, radio->want, radio->want_length) == 0 && (!radio->target.found || signal > radio->target.signal) &&
+-	    length - 36 <= ELEMENTS_MOST && radio->sta == NULL && !radio->target_fixed &&
+-	    (is_zero_ether_addr(radio->want_bssid) || memcmp(radio->want_bssid, frame + 16, ETH_ALEN) == 0)) {
++	    length - 36 <= ELEMENTS_MOST && radio->sta == NULL && !radio->target_fixed && may_choose(radio, frame + 16)) {
+ 		/*
+ 		 * (Only the access point that was asked for, if one was, and only until the join has chosen: a stronger beacon of
+ 		 * the same name must not replace the address, capability and elements of the one the join is made with.)
+@@ -1899,10 +1914,10 @@ station_width(struct lx_radio *radio, struct linuxkpi_ieee80211_channel *primary
+  * channel taken; the access point made a station the driver knows; authentication; association;
+  * the handshake; the keys. 0 when frames can pass, or an errno with the reason said. A network
+  * that was joined before is left first. The access point is the one a scan has heard best --
+- * the last scan, if that heard the network, or one made now.
++ * the last scan, if that heard the network, or one made now -- of those station_join() lets it choose.
+  */
+ static int
+-station_join(struct lx_radio *radio, const struct hakios_sta_join *what)
++station_join_best(struct lx_radio *radio, const struct hakios_sta_join *what)
+ {
+ 	const uint8_t *name = what->ssid;
+ 	unsigned name_length = what->ssid_length;
+@@ -1944,7 +1959,6 @@ station_join(struct lx_radio *radio, const struct hakios_sta_join *what)
+ 	/* (under the lock: heard() writes the target under it, from the receive thread) */
+ 	lx_os_lock();
+ 	bzero(target, sizeof(*target));
+-	memcpy(radio->want_bssid, what->bssid, ETH_ALEN);
+ 	radio->target_fixed = false;
+ 	lx_os_unlock();
+ 	if ((ret = station_up(radio)) != 0) {
+@@ -1956,8 +1970,7 @@ station_join(struct lx_radio *radio, const struct hakios_sta_join *what)
+ 		const struct lx_heard *network = &radio->heard[i];
+ 
+ 		if (network->name_length == name_length && memcmp(network->name, name, name_length) == 0 && network->elements_length != 0 &&
+-		    (is_zero_ether_addr(what->bssid) || memcmp(what->bssid, network->sender, ETH_ALEN) == 0) &&
+-		    (!target->found || network->signal > target->signal)) {
++		    may_choose(radio, network->sender) && (!target->found || network->signal > target->signal)) {
+ 			target->found = true;
+ 			memcpy(target->address, network->sender, ETH_ALEN);
+ 			target->frequency = network->frequency;
+@@ -1969,7 +1982,11 @@ station_join(struct lx_radio *radio, const struct hakios_sta_join *what)
+ 		}
+ 	}
+ 	lx_os_unlock();
+-	for (unsigned attempt = 0; attempt < 3 && !target->found; attempt++) {
++	if (target->found && target->signal < SIGNAL_WEAK && radio->silent_count == 0 && is_zero_ether_addr(radio->want_bssid)) {
++		/* (one scan misses access points: a network's nearest may not be in the last one. heard() keeps the best of both) */
++		station_scan(radio, name, name_length, false, NULL);
++	}
++	for (unsigned attempt = 0; attempt < (radio->silent_count != 0 ? 1 : 3) && !target->found; attempt++) {
+ 		station_scan(radio, name, name_length, false, NULL);
+ 	}
+ 	/* the choice is made: a beacon heard from here on does not change it (the join goes on with this one's address and elements) */
+@@ -1977,7 +1994,8 @@ station_join(struct lx_radio *radio, const struct hakios_sta_join *what)
+ 	radio->target_fixed = true;
+ 	lx_os_unlock();
+ 	if (!target->found) {
+-		lx_tell("lx: THE NETWORK THAT IS WANTED WAS NOT HEARD (a name of %u bytes), in three scans\n", name_length);
++		lx_tell("lx: THE NETWORK THAT IS WANTED WAS NOT HEARD%s (a name of %u bytes), in %s\n", radio->silent_count != 0 ?
++		    " from any other access point" : "", name_length, radio->silent_count != 0 ? "one more scan" : "three scans");
+ 		return (ENOENT);
+ 	}
+ 	channel = linuxkpi_ieee80211_get_channel(hw->wiphy, target->frequency);
+@@ -2204,6 +2222,31 @@ out:
+ 	return (error);
+ }
+ 
++/*
++ * Join the network by the best of its access points; one that does not answer is passed over for the next best, the
++ * network looked for once more when none of those heard is left. An access point that was asked for by its address is
++ * tried first, and the others of its name after it. One that refuses, or a handshake that fails, ends the join: the
++ * others would say the same.
++ */
++static int
++station_join(struct lx_radio *radio, const struct hakios_sta_join *what)
++{
++	int error;
++
++	lx_os_lock();
++	radio->silent_count = 0;
++	memcpy(radio->want_bssid, what->bssid, ETH_ALEN);
++	lx_os_unlock();
++	while ((error = station_join_best(radio, what)) == ETIMEDOUT && radio->target.found && radio->silent_count < SILENT_MOST) {
++		lx_os_lock();
++		memcpy(radio->silent[radio->silent_count++], radio->target.address, ETH_ALEN);
++		bzero(radio->want_bssid, ETH_ALEN);
++		lx_os_unlock();
++		lx_tell("lx: that access point is passed over (%u so far): the next best of the network is tried\n", radio->silent_count);
++	}
++	return (error == ENOENT && radio->silent_count != 0 ? ETIMEDOUT : error);
++}
++
+ /* ---- for the rest of the layer ---------------------------------------------------------------------------- */
+ 
+ /* Join the network the kernel was given the name and passphrase of. 0 when frames can pass, or an errno. */

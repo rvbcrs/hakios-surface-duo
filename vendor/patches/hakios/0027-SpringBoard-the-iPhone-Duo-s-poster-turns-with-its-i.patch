@@ -1,0 +1,91 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: rvbcrs <11782065+rvbcrs@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 17:00:47 +0100
+Subject: [PATCH 27/48] SpringBoard: the iPhone Duo's poster turns with its
+ inner display
+
+PaperBoardUI lets a poster turn with its display only where PosterFoundation's
+PFContextSupportsDynamicRotation says so, which on a phone is
+DISPLAY_TYPE_AUX: a display that is not the main one and over 500 points
+each way, as PosterKit types the iPhone Duo's inner display beside its
+cover display. Here the inner display is the only and so the main one,
+DISPLAY_TYPE_EMBEDDED: in landscape the poster stayed upright to the panel
+and -[PBUIPosterViewController _updateLandscapeBlur] laid the lock poster's
+blur over it (luminanceCurveMap 0.88, colorSaturate 1.5, gaussianBlur 45),
+the wallpaper a dark smear at about a fifth of MercuryPoster's brightness.
+
+PaperBoardUI's soft link to the function (24B91020: 0x271de39f0, checked to
+be empty or the function at 0x1c54d33f4) is given one that asks for AUX
+where EMBEDDED is asked. On the phone the hero poster is drawn turned and
+clear, as the iPhone Duo simulator draws it on its inner display.
+---
+ userland/userland/src/inject_sb.c | 49 +++++++++++++++++++++++++++++++
+ 1 file changed, 49 insertions(+)
+
+diff --git a/userland/userland/src/inject_sb.c b/userland/userland/src/inject_sb.c
+index 8978e154..4515c88d 100644
+--- a/userland/userland/src/inject_sb.c
++++ b/userland/userland/src/inject_sb.c
+@@ -2209,6 +2209,54 @@ start_resolving(id self, SEL selector, id display)
+ 	replay_interface_orientation(10);
+ }
+ 
++/*
++ * THE INNER DISPLAY'S POSTER TURNS WITH IT (24B91020). PaperBoardUI asks whether a poster turns with its display
++ * (PBUISupportsDynamicRotation, 24 places: rotation, configuration, its scenes and -_updateLandscapeBlur) through
++ * PosterFoundation's PFContextSupportsDynamicRotation(role, display type, device class), which on a phone says yes only
++ * for DISPLAY_TYPE_AUX -- what PosterKit's PRDisplayTypeFromFBSDisplayConfiguration makes of a display that is not the
++ * main one and over 500 points each way: the iPhone Duo's inner display beside its cover display, where the simulator
++ * draws the hero poster turned and clear. Here the inner display is the only one and so the main one,
++ * DISPLAY_TYPE_EMBEDDED: in landscape the poster stayed upright to the panel and -[PBUIPosterViewController
++ * _updateLandscapeBlur] laid the lock poster's blur over it (luminanceCurveMap 0.88, colorSaturate 1.5, gaussianBlur 45),
++ * the wallpaper a dark smear at about a fifth of MercuryPoster's brightness (physical, 21.12). PaperBoardUI's soft link
++ * to the function (the cache its getter keeps) is given one that asks for AUX where EMBEDDED is asked.
++ */
++#define PaperBoardUIDynamicRotationLink 0x271de39f0UL    /* PaperBoardUI 24B91020: _getPFContextSupportsDynamicRotationSymbolLoc's cache */
++#define PFContextSupportsDynamicRotationIMP 0x1c54d33f4UL /* PosterFoundation 24B91020 */
++
++static BOOL (*pf_supports_dynamic_rotation)(id role, id display_type, long device_class);
++static CFStringRef display_type_embedded, display_type_aux;
++
++static BOOL
++inner_supports_dynamic_rotation(id role, id display_type, long device_class)
++{
++	if (display_type != NULL && CFEqual((CFStringRef)display_type, display_type_embedded)) {
++		display_type = (id)display_type_aux;
++	}
++	return pf_supports_dynamic_rotation(role, display_type, device_class);
++}
++
++static void
++inner_poster_turns(void)
++{
++	void *pf = dlopen("/System/Library/PrivateFrameworks/PosterFoundation.framework/PosterFoundation", RTLD_NOW);
++	void *f = pf != NULL ? dlsym(pf, "PFContextSupportsDynamicRotation") : NULL;
++	CFStringRef *embedded = pf != NULL ? dlsym(pf, "PFDisplayTypeEmbedded") : NULL, *aux = pf != NULL ? dlsym(pf, "PFDisplayTypeAuxiliary") : NULL;
++	uintptr_t *link = (uintptr_t *)(PaperBoardUIDynamicRotationLink + slide);
++
++	if (f == NULL || (uintptr_t)f != PFContextSupportsDynamicRotationIMP + slide || embedded == NULL || aux == NULL ||
++	    (*link != 0 && *link != (uintptr_t)f)) {
++		say("hakios: the inner display's poster: PFContextSupportsDynamicRotation at %#lx, PaperBoardUI's link %#lx; left alone\n",
++		    f != NULL ? (uintptr_t)f - slide : 0, *link);
++		return;
++	}
++	pf_supports_dynamic_rotation = f;
++	display_type_embedded = *embedded;
++	display_type_aux = *aux;
++	*link = (uintptr_t)inner_supports_dynamic_rotation;
++	say("hakios: the inner display's poster turns with it: PaperBoardUI asks for DISPLAY_TYPE_AUX\n");
++}
++
+ __attribute__((constructor))
+ static void
+ hakios_springboard_init(void)
+@@ -2311,6 +2359,7 @@ hakios_springboard_init(void)
+ 	    0x2251c277cUL /* 24B91020 */, (IMP)note_interface_orientation, (IMP *)&original_note_interface_orientation)) {
+ 		replace_method("SBFDisplayContentModeResolver", "_startResolvingContentModeOfDisplay:", 0x1bb41ac1cUL /* 24B91020 */,
+ 		    (IMP)start_resolving, (IMP *)&original_start_resolving);
++		inner_poster_turns();
+ 	}
+ 	/*
+ 	 * Battery hooks on UIDevice: these are the methods every app and SpringBoard itself calls, so

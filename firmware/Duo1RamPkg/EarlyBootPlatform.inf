@@ -1,0 +1,22 @@
+[Defines]
+  INF_VERSION = 0x00010005
+  BASE_NAME = EarlyBootPlatform
+  FILE_GUID = a390b388-79d7-42c3-b3e0-c9684f4014da
+  MODULE_TYPE = SEC
+  LIBRARY_CLASS = PlatformPrePiLib
+[Sources]
+  EarlyBoot.c
+  VendorPlatformUtils.c
+[Packages]
+  MdePkg/MdePkg.dec
+  QcomCommonPkg/QcomCommonPkg.dec
+  QcomPkg/QcomPkg.dec
+  AndromedaPkg/AndromedaPkg.dec
+[LibraryClasses]
+  BaseLib
+  CacheMaintenanceLib
+  IoLib
+  PlatformHwioLib
+  TimerLib
+  QcomUefiCfgMemoryMapHelperLib
+  QcomMmuDetachHelperLib

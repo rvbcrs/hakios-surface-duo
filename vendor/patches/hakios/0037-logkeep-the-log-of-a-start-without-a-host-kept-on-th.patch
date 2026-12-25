@@ -1,0 +1,262 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: rvbcrs <11782065+rvbcrs@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 19:12:41 +0100
+Subject: [PATCH 37/48] logkeep: the log of a start without a host, kept on the
+ data volume
+
+kern.hakios.log (root, read only) gives the log the loader hands to a
+host. /hakios/bin/logkeep writes it to /var/logkeep/start.log during the
+first five minutes and keeps the two before it; logkeep_show=1 prints the
+last one for a host.
+
+ustacks= takes several names with commas between them, to see both ends
+of a wait in one boot.
+---
+ Documentation/boot-args.md               |  6 +--
+ arch/arm64/kernel/loader_return.c        | 20 ++++++++
+ arch/arm64/kernel/user_exception_trace.c | 20 ++++++--
+ darwin/userland/logkeep.c                | 61 ++++++++++++++++++++++++
+ darwin/userland/root26-darwin.sh         |  6 ++-
+ drivers/board/input.c                    | 29 +++++++++++
+ 6 files changed, 135 insertions(+), 7 deletions(-)
+ create mode 100644 darwin/userland/logkeep.c
+
+diff --git a/Documentation/boot-args.md b/Documentation/boot-args.md
+index 07f01158..77e4b591 100644
+--- a/Documentation/boot-args.md
++++ b/Documentation/boot-args.md
+@@ -707,10 +707,10 @@ beside the code, so the file named in each heading has the full explanation.
+ | Argument | What the source says |
+ | --- | --- |
+ | `systrace` | Bring-up aid: with boot-arg systrace set, describe every fatal-looking exception a user thread takes, before it is delivered. |
+-| `ustacks` | ustacks=NAME ustacks_at=SECONDS [ustacks_ms=MILLISECONDS]: that long after boot (and then periodically) print where every thread of every process called NAME is -- pc, lr and the return addresses up the stack. |
+-| `ustacks_at` | ustacks=NAME ustacks_at=SECONDS [ustacks_ms=MILLISECONDS]: that long after boot (and then periodically) print where every thread of every process called NAME is -- pc, lr and the return addresses up the stack. |
++| `ustacks` | ustacks=NAME[,NAME ...] ustacks_at=SECONDS [ustacks_ms=MILLISECONDS]: that long after boot (and then periodically) print where every thread of every process called NAME is -- pc, lr and the return addresses up the stack. |
++| `ustacks_at` | ustacks=NAME[,NAME ...] ustacks_at=SECONDS [ustacks_ms=MILLISECONDS]: that long after boot (and then periodically) print where every thread of every process called NAME is -- pc, lr and the return addresses up the stack. |
+ | `ustacks_count` | ustacks_count=N: so many times, then no more (0: for ever) |
+-| `ustacks_ms` | ustacks=NAME ustacks_at=SECONDS [ustacks_ms=MILLISECONDS]: that long after boot (and then periodically) print where every thread of every process called NAME is -- pc, lr and the return addresses up the stack. |
++| `ustacks_ms` | ustacks=NAME[,NAME ...] ustacks_at=SECONDS [ustacks_ms=MILLISECONDS]: that long after boot (and then periodically) print where every thread of every process called NAME is -- pc, lr and the return addresses up the stack. |
+ | `ustacks_threads` | ustacks_threads=N: only the first N (1: the main thread) |
+ | `ustacks_tname` | ustacks_tname=TEXT: only the threads whose name has TEXT in it (ustacks_tname=coreanimation: the window server's render-server and its other threads), each line with the thread's name and, in the first, the time in microseconds of mach_absolute_time (as the "tl:" lines of tools/latency.py); the line… |
+ 
+diff --git a/arch/arm64/kernel/loader_return.c b/arch/arm64/kernel/loader_return.c
+index 78510905..83579059 100644
+--- a/arch/arm64/kernel/loader_return.c
++++ b/arch/arm64/kernel/loader_return.c
+@@ -374,6 +374,26 @@ loader_log_linearize(void)
+ 	loader_log_len = LOADER_LOG_HEAD + LOADER_LOG_RING;
+ }
+ 
++/*
++ * The log as it stands, oldest first, in at most three pieces: the head, the ring from its oldest character, and the
++ * ring's beginning. For kern.hakios.log (drivers/board/input.c): a phone started without a host has nobody to fetch it.
++ * Not locked: what is written meanwhile may show in the last piece twice or not at all.
++ */
++uint32_t loader_log_piece(unsigned i, const char **at);
++
++uint32_t
++loader_log_piece(unsigned i, const char **at)
++{
++	uint32_t ring_at = loader_log_ring_at;
++	bool wrapped = loader_log_wrapped && !loader_log_linear;
++
++	*at = loader_log + (i == 0 ? 0 : LOADER_LOG_HEAD + (i == 1 ? ring_at : 0));
++	if (!wrapped) {
++		return i == 0 ? loader_log_len : 0;
++	}
++	return i == 0 ? LOADER_LOG_HEAD : i == 1 ? LOADER_LOG_RING - ring_at : i == 2 ? ring_at : 0;
++}
++
+ /* Patched by the loader: { magic, PA of its return stub, checkpoint to stop at, PA - VA }. See start.s. */
+ extern uint64_t loader_stub_slot[4];
+ 
+diff --git a/arch/arm64/kernel/user_exception_trace.c b/arch/arm64/kernel/user_exception_trace.c
+index 64e0b9fc..c47dfb5d 100644
+--- a/arch/arm64/kernel/user_exception_trace.c
++++ b/arch/arm64/kernel/user_exception_trace.c
+@@ -202,7 +202,7 @@ user_abort_trace(void)
+ }
+ 
+ /*
+- * Boot-args ustacks=NAME ustacks_at=SECONDS [ustacks_ms=MILLISECONDS]: that long after boot
++ * Boot-args ustacks=NAME[,NAME ...] ustacks_at=SECONDS [ustacks_ms=MILLISECONDS]: that long after boot
+  * (and then periodically) print where every thread of every process called NAME is -- pc, lr
+  * and the return addresses up the stack. Shows what a daemon that "does nothing" waits for.
+  * ustacks_now(NAME) does it at once: under QEMU, "qemu/touch.py stacks NAME" on the host.
+@@ -221,7 +221,7 @@ extern lck_mtx_t tasks_threads_lock;
+ #define USTACKS_MAX_THREADS 96
+ #define USTACKS_MAX_FRAMES  14
+ 
+-static char ustacks_name[32];
++static char ustacks_name[128];         /* one name, or several with commas between them */
+ static uint32_t ustacks_every;
+ static uint32_t ustacks_threads = USTACKS_MAX_THREADS;  /* boot-arg ustacks_threads=N: only the first N (1: the main thread) */
+ /*
+@@ -420,6 +420,20 @@ ustacks_top(void)
+ 	}
+ }
+ 
++/* is NAME one of the names of ustacks=NAME[,NAME ...]? */
++static bool
++ustacks_wanted(const char *name)
++{
++	size_t n = strlen(name);
++
++	for (const char *w = ustacks_name; n != 0 && (w = strnstr(w, name, strlen(w))) != NULL; w += n) {
++		if ((w == ustacks_name || w[-1] == ',') && (w[n] == ',' || w[n] == '\0')) {
++			return true;
++		}
++	}
++	return false;
++}
++
+ static void
+ ustacks_fire(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
+ {
+@@ -435,7 +449,7 @@ ustacks_fire(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
+ 	queue_iterate(&tasks, task, task_t, tasks) {
+ 		struct proc *proc = get_bsdtask_info(task);
+ 
+-		if (count < 8 && proc != NULL && strncmp(proc_name_address(proc), ustacks_name, sizeof(ustacks_name)) == 0) {
++		if (count < 8 && proc != NULL && ustacks_wanted(proc_name_address(proc))) {
+ 			task_reference(task);
+ 			found[count++] = task;
+ 		}
+diff --git a/darwin/userland/logkeep.c b/darwin/userland/logkeep.c
+new file mode 100644
+index 00000000..0be5f4bc
+--- /dev/null
++++ b/darwin/userland/logkeep.c
+@@ -0,0 +1,61 @@
++/*
++ * logkeep: the log of a start without a host, kept on the data volume.
++ *
++ * usage: logkeep DIRECTORY         (from /etc/rc.jobs, in the background)
++ *
++ * With no computer on the cable nobody fetches the kernel's log (kern.hakios.log), and it is gone with the RAM. This
++ * writes it to DIRECTORY/start.log every ten seconds for the first five minutes, after the last start's has become
++ * start.1.log, and that one start.2.log. With boot-arg logkeep_show=1 the last start's is printed first, for a host:
++ * "logkeep| " before each line. Only root can read the files: the log names networks and addresses.
++ */
++#include <fcntl.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/stat.h>
++#include <sys/sysctl.h>
++#include <unistd.h>
++
++enum { ROOM = 2 << 20, EVERY = 10, TIMES = 30 };
++
++int
++main(int argc, char **argv)
++{
++	static char log[ROOM];
++	char args[2048] = "", line[1024];
++	size_t size = sizeof(args) - 1;
++	FILE *old;
++
++	if (argc != 2 || (mkdir(argv[1], 0700) != 0 && access(argv[1], W_OK) != 0) || chdir(argv[1]) != 0) {
++		perror("logkeep");
++		return 1;
++	}
++	rename("start.1.log", "start.2.log");
++	rename("start.log", "start.1.log");
++	sysctlbyname("kern.bootargs", args, &size, NULL, 0);
++	if (strstr(args, "logkeep_show=1") != NULL && (old = fopen("start.1.log", "r")) != NULL) {
++		while (fgets(line, sizeof(line), old) != NULL) {
++			printf("logkeep| %s", line);
++		}
++		fclose(old);
++		printf("logkeep: the end of the last start's log\n");
++	}
++	for (int i = 0; i < TIMES; i++) {
++		int fd;
++
++		size = sizeof(log);
++		if (sysctlbyname("kern.hakios.log", log, &size, NULL, 0) != 0) {
++			perror("logkeep: kern.hakios.log");
++			return 1;
++		}
++		/* (beside the last one and then in its place: a phone switched off in between keeps a whole one) */
++		fd = open("start.new", O_WRONLY | O_CREAT | O_TRUNC, 0600);
++		if (fd < 0 || write(fd, log, size) != (ssize_t)size || fsync(fd) != 0 || close(fd) != 0 ||
++		    rename("start.new", "start.log") != 0) {
++			perror("logkeep: start.log");
++			return 1;
++		}
++		sleep(EVERY);
++	}
++	return 0;
++}
+diff --git a/darwin/userland/root26-darwin.sh b/darwin/userland/root26-darwin.sh
+index c0a917fd..3505d311 100644
+--- a/darwin/userland/root26-darwin.sh
++++ b/darwin/userland/root26-darwin.sh
+@@ -61,6 +61,9 @@ pac_strip "$OBJ/apfsrw_test"
+ # XTRA, Qualcomm's predicted orbits, fetched for the modem's GNSS receiver and given to the kernel (darwin/userland/xtra_fetch.m)
+ $DYN -fobjc-arc -framework Foundation -o "$OBJ/xtra_fetch" "$RN/userland/xtra_fetch.m"
+ pac_strip "$OBJ/xtra_fetch"
++# the log of a start without a host, kept on the data volume (darwin/userland/logkeep.c)
++$DYN -o "$OBJ/logkeep" "$RN/userland/logkeep.c"
++pac_strip "$OBJ/logkeep"
+ # the system's sleep from a shell (darwin/userland/pm_test.c: what keeps it awake, sleep now, a wake asked for)
+ $DYN -Wall -Wextra -framework CoreFoundation -framework IOKit -o "$OBJ/pm_test" "$RN/userland/pm_test.c"
+ pac_strip "$OBJ/pm_test"
+@@ -117,6 +120,7 @@ cp "$OBJ/apfsrw_test" "$T/bin/apfsrw_test"
+ "$LDID" -S "$T/bin/apfsrw_test"
+ cp "$OBJ/torch_test" "$T/bin/torch_test"
+ cp "$OBJ/xtra_fetch" "$T/bin/xtra_fetch"
++cp "$OBJ/logkeep" "$T/bin/logkeep"
+ cp "$OBJ/pm_test" "$T/bin/pm_test"
+ "$LDID" -S "$T/bin/pm_test"
+ cp "$OBJ/record_test" "$T/bin/record_test"
+@@ -643,7 +647,7 @@ fi
+ #  sets its own HOME to /usr/local/sapd-home, since the runner forces HOME=/var/mobile. The system image places
+ #  sapd on the flash with SAPD_DIR, so the line is harmless when it is absent: exec fails and the store falls back.
+ #  xtra_fetch waits, at a minute's pace, for the modem's GNSS receiver, which is there with modem=1 alone.)
+-{ echo "/hakios/bin/var_store watch &"; echo "/var/jb/bin/sh /var/jb/prep.sh &"; [ -n "${SAPD_RC:-}" ] && echo "/usr/local/sapd >> /var/sapd.log &"; echo "/hakios/bin/xtra_fetch >> /var/xtra.log &"; cat $T/etc/rc.jobs; } > $T/etc/rc.jobs.new && mv $T/etc/rc.jobs.new $T/etc/rc.jobs
++{ echo "/hakios/bin/logkeep /var/logkeep &"; echo "/hakios/bin/var_store watch &"; echo "/var/jb/bin/sh /var/jb/prep.sh &"; [ -n "${SAPD_RC:-}" ] && echo "/usr/local/sapd >> /var/sapd.log &"; echo "/hakios/bin/xtra_fetch >> /var/xtra.log &"; cat $T/etc/rc.jobs; } > $T/etc/rc.jobs.new && mv $T/etc/rc.jobs.new $T/etc/rc.jobs
+ # The image is what somebody would be handed to run this on a second phone, and two of the things put in it
+ # are secrets: the Wi-Fi network's name and passphrase, and this machine's ssh keys. One small file each in
+ # an image of megabytes: said here, and the image is then readable by its owner alone.
+diff --git a/drivers/board/input.c b/drivers/board/input.c
+index 3d499036..522dbd4a 100644
+--- a/drivers/board/input.c
++++ b/drivers/board/input.c
+@@ -149,6 +149,35 @@ SYSCTL_DECL(_kern_hakios);
+ SYSCTL_PROC(_kern_hakios, OID_AUTO, restart_phone, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,
+     sysctl_restart_phone, "I", "1: restart the whole phone (PSCI SYSTEM_RESET), into Android");
+ 
++/*
++ * kern.hakios.log (root, read only): the log the loader hands to a host. darwin/userland/logkeep.c keeps it on the data volume
++ * for a start without one.
++ */
++extern uint32_t loader_log_piece(unsigned i, const char **at);
++
++static int
++sysctl_loader_log SYSCTL_HANDLER_ARGS
++{
++	int error = 0;
++
++#pragma unused(oidp, arg1, arg2)
++	if (!kauth_cred_issuser(kauth_cred_get())) {
++		return EPERM;           /* (it names processes, networks and addresses) */
++	}
++	for (unsigned i = 0; i < 3 && error == 0; i++) {
++		const char *at;
++		uint32_t size = loader_log_piece(i, &at);
++
++		if (size != 0) {
++			error = SYSCTL_OUT(req, at, size);
++		}
++	}
++	return error;
++}
++
++SYSCTL_PROC(_kern_hakios, OID_AUTO, log, CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0,
++    sysctl_loader_log, "S", "the log since the kernel started (root)");
++
+ /* With touch_lock held. */
+ static void
+ count_fingers(uint32_t type, uint32_t finger)

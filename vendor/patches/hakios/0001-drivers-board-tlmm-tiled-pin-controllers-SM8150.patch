@@ -1,0 +1,525 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: rvbcrs <11782065+rvbcrs@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 17:52:29 +0100
+Subject: [PATCH 01/48] drivers/board/tlmm: tiled pin controllers (SM8150)
+
+A SoC file may give pins { tile-bases, pin-tiles }: each tile's base and
+the tile of each GPIO. tlmm_pin_base() maps a pin's tile on first use;
+GPIO n's registers stay 0x1000 n into it, as in Linux's pinctrl-msm.c.
+A SoC of one block is unchanged. tools/boards.py checks that the two keys
+come together and that every index names a tile.
+---
+ Documentation/chipsets.md              |   2 +-
+ MAINTAINERS                            |   1 +
+ arch/arm64/boot/dts/_template/soc.dtsi |   6 ++
+ drivers/board/board.h                  |   5 +
+ drivers/board/tlmm.h                   |  39 ++++++-
+ tools/boards.py                        |  22 +++-
+ tools/devicetree.py                    |   6 +-
+ workbench/README.md                    |   1 +
+ workbench/boards_test.py               |  23 ++++-
+ workbench/run.sh                       |   2 +-
+ workbench/tlmm_model.h                 |  51 ++++++++--
+ workbench/tlmm_tiles_test.c            | 135 +++++++++++++++++++++++++
+ 12 files changed, 276 insertions(+), 17 deletions(-)
+ create mode 100644 workbench/tlmm_tiles_test.c
+
+diff --git a/Documentation/chipsets.md b/Documentation/chipsets.md
+index 3c0e2049..67e6c7ee 100644
+--- a/Documentation/chipsets.md
++++ b/Documentation/chipsets.md
+@@ -99,7 +99,7 @@ hold, the helper is the place to work, not each driver that uses it.
+ | Header | From the SoC file | What it takes for granted | On a new chip |
+ | --- | --- | --- | --- |
+ | `board/mmio.h`, `time.h`, `cache.h`, `kernel.h`, `log.h`, `board.h` | — | Nothing of a chip: the kernel's and the arm64 architecture's | Nothing to do |
+-| `board/tlmm.h`, and `board/i2c_gpio.h` on it | `pins { tlmm }` | One block of pins, GPIO n's two registers 0x1000 × n into it, the configuration word of Linux's `pinctrl-msm.c` (pull [1:0], function [5:2], drive [8:6], output [9]); up to 256 pins | A pin controller whose node has one `reg` is of this kind, and `tools/boards.py new --dts` writes `pins { }`. One in tiles (`reg-names` such as "north" and "south") is not: `new` says so and writes none, and the part drivers that drive pins wait for tiles in `tlmm.h` |
++| `board/tlmm.h`, and `board/i2c_gpio.h` on it | `pins { tlmm }`; in tiles also `tile-bases`, `pin-tiles` | One block of pins, GPIO n's two registers 0x1000 × n into it, the configuration word of Linux's `pinctrl-msm.c` (pull [1:0], function [5:2], drive [8:6], output [9]); up to 256 pins. Or up to 8 tiles, GPIO n's registers 0x1000 × n into the tile `pin-tiles` gives it, each tile mapped when one of its pins is first used (`tlmm_pin_base()`) | A pin controller whose node has one `reg` is of this kind, and `tools/boards.py new --dts` writes `pins { }`. One in tiles (`reg-names` such as "north" and "south"; SM8150) needs `tile-bases` and `pin-tiles` by hand from Linux's `pinctrl-CODENAME.c`: `new` says so and writes no `pins { }` |
+ | `board/qcom_cc.h` | Where each controller is: `clocks { gcc, dispcc }`, `adreno { gpucc }`, `camera { camcc }` | The kinds of register of Linux's drivers/clk/qcom: a branch's CBCR (on in bit 0, off in bit 31), a vote register, an RCG's command and configuration registers, a GDSC (bit 0 collapses it, bit 31 says it has power), a block's reset | Which register is which clock is the chip's: the offsets are in its `gcc-CODENAME.c` and `dispcc-CODENAME.c`, and go into the SoC file's keys (`clocks { }`, `camera { }`) or the part driver's own data |
+ | `board/spmi.h` | `spmi { }` | A PMIC arbiter of version 5, 7 or 8, told by its version register | Versions 2 and 3 are not known; version 7 is written from memory ("The PMIC arbiter" above). Start with `buttons=1`, which only reads |
+ | `board/cmd_db.h` | `rpmh { cmd-db, cmd-db-size }` | The command database as Linux's `cmd-db.c` reads it | Nothing; the names in it are the chip's and its PMICs' (`ddr=1` and `speaker_probe=1` print names the database has) |
+diff --git a/MAINTAINERS b/MAINTAINERS
+index 6432455b..3fda58ff 100644
+--- a/MAINTAINERS
++++ b/MAINTAINERS
+@@ -341,6 +341,7 @@ T:	workbench/geni_uart_test.c
+ T:	workbench/geni_spi_test.c
+ T:	workbench/i2c_gpio_test.c
+ T:	workbench/tlmm_test.c
++T:	workbench/tlmm_tiles_test.c
+ T:	workbench/spmi_test.c
+ T:	workbench/rpmh_test.c
+ T:	workbench/cmd_db_test.c
+diff --git a/arch/arm64/boot/dts/_template/soc.dtsi b/arch/arm64/boot/dts/_template/soc.dtsi
+index 16a42db6..37298c0c 100644
+--- a/arch/arm64/boot/dts/_template/soc.dtsi
++++ b/arch/arm64/boot/dts/_template/soc.dtsi
+@@ -41,6 +41,12 @@
+ 		tlmm = <0x0f100000>;            // where GPIO 0's registers are; GPIO n's are 0x1000 n further. The pin
+ 		                                // controller's node (qcom,CODENAME-pinctrl): in Linux's trees its reg; in
+ 		                                // the vendor's, whose reg is the whole 16 MiB block, 0x100000 above it
++		tile-bases = <0x03100000 0x03500000 0x03900000 0x03d00000>;     // optional, with pin-tiles: a pin
++		                                // controller in tiles (reg-names "west", "east", "north", "south" in
++		                                // Linux's tree; SM8150's here), each tile's base, up to 8. GPIO n's
++		                                // registers are then 0x1000 n into its tile; tlmm is GPIO 0's, in its tile
++		pin-tiles = <3 3 3 3 3 3 3 3 2 2>;      // optional, with tile-bases: the tile each GPIO is in, from GPIO 0,
++		                                // an index into tile-bases (Linux's pinctrl-CODENAME.c: PINGROUP(n, TILE, ...))
+ 	};
+ 
+ 	// The PMIC arbiter (qcom,spmi-pmic-arb), by its reg-names: for the features "buttons-pmic",
+diff --git a/drivers/board/board.h b/drivers/board/board.h
+index fa7b080b..3a5d1c7b 100644
+--- a/drivers/board/board.h
++++ b/drivers/board/board.h
+@@ -87,6 +87,7 @@ enum {
+ #define HAKIOS_CPU_GROUPS       4               /* groups of cores with a clock of their own, at most */
+ #define HAKIOS_TSENS_MAX        8               /* TSENS controllers of a SoC, at most (SM8845 has seven) */
+ #define HAKIOS_CAMERA_CLOCKS    8               /* MCLKs, and CSI receivers, of a SoC's camera, at most */
++#define HAKIOS_TLMM_TILES       8               /* tiles of a SoC's pin controller, at most (SM8150 has four) */
+ 
+ /* the layouts of the cores' frequency hardware (soc: cpufreq { block }; board/cpufreq_hw.h) */
+ enum {
+@@ -165,6 +166,10 @@ struct hakios_board {
+ 	/* the SoC's own pins (soc: pins { }) */
+ 	struct {
+ 		uint32_t tlmm;                  /* where GPIO 0's registers are; GPIO n's are 0x1000 n further */
++		/* a SoC whose pins are in tiles (tile-bases, pin-tiles): GPIO n's registers 0x1000 n into its tile */
++		uint8_t tiles;                  /* 0: one block, at tlmm */
++		uint32_t tile_base[HAKIOS_TLMM_TILES];
++		uint8_t pin_tile[256];          /* which tile each GPIO is in, an index into tile_base */
+ 	} pins;
+ 
+ 	/* the SMMU that stands between the SoC's devices and memory (soc: smmu { }); the GPU has its own (adreno { }) */
+diff --git a/drivers/board/tlmm.h b/drivers/board/tlmm.h
+index c66798b9..728065df 100644
+--- a/drivers/board/tlmm.h
++++ b/drivers/board/tlmm.h
+@@ -10,6 +10,11 @@
+  *   #define HAKIOS_TLMM tlmm
+  *   #include "tlmm.h"
+  *
++ * A SoC whose pins are in tiles (SM8150: pins { tile-bases, pin-tiles }) has GPIO n's registers 0x1000 n
++ * into the tile the pin is in, not into one block: tlmm_pin_base() maps each tile the first time one
++ * of its pins is used, and HAKIOS_TLMM is not used for it. That needs board.h, which every driver
++ * includes before this file; without it (the tests of tlmm.h alone) the pins are one block.
++ *
+  * Register layout: Linux drivers/pinctrl/qcom/pinctrl-msm.c.
+  */
+ #ifndef HAKIOS_TLMM_H
+@@ -20,8 +25,38 @@
+ #endif
+ 
+ #define TLMM_SIZE               0x100000UL      /* 256 pins of 0x1000 each */
+-#define GPIO_CFG(n)             ((HAKIOS_TLMM) + 0x1000UL * (n))        /* [1:0] pull, [5:2] function, [8:6] drive, [9] output */
+-#define GPIO_IO(n)              ((HAKIOS_TLMM) + 0x1000UL * (n) + 4)    /* bit 0 in, bit 1 out */
++
++/* where GPIO PIN's registers are counted from: its tile's mapping, or the one block's (HAKIOS_TLMM) */
++static inline vm_offset_t __attribute__((unused))
++tlmm_pin_base(uint32_t pin)
++{
++#ifdef _HAKIOS_BOARD_H
++	/*
++	 * ponytail: each file that includes this looks the board up and maps a tile once (the board does not change
++	 * once found: board.c); two threads at once may do it twice, harmless. A pin access costs two tests then.
++	 */
++	static vm_offset_t tile[HAKIOS_TLMM_TILES];
++	static const struct hakios_board *b;
++	static bool looked;
++
++	if (!looked) {
++		b = hakios_board();
++		looked = true;
++	}
++	if (b != NULL && b->pins.tiles != 0 && pin < 256) {
++		unsigned t = b->pins.pin_tile[pin];     /* below tiles: tools/boards.py check */
++
++		if (tile[t] == 0) {
++			tile[t] = ml_io_map(b->pins.tile_base[t], TLMM_SIZE);
++		}
++		return tile[t];
++	}
++#endif
++	return HAKIOS_TLMM;
++}
++
++#define GPIO_CFG(n)             (tlmm_pin_base(n) + 0x1000UL * (n))     /* [1:0] pull, [5:2] function, [8:6] drive, [9] output */
++#define GPIO_IO(n)              (tlmm_pin_base(n) + 0x1000UL * (n) + 4) /* bit 0 in, bit 1 out */
+ #define PULL_NONE               0
+ #define PULL_DOWN               1
+ #define PULL_KEEPER             2
+diff --git a/tools/boards.py b/tools/boards.py
+index fafdd484..2375a80e 100755
+--- a/tools/boards.py
++++ b/tools/boards.py
+@@ -68,6 +68,7 @@ class U64(int):
+ 
+ # key: (type, required). Types: str, int (32-bit), U64, bool, [int] and so on; a tuple of strings is a choice.
+ TSENS_MAX = 8   # HAKIOS_TSENS_MAX (drivers/board/board.h)
++TLMM_TILES = 8  # HAKIOS_TLMM_TILES (drivers/board/board.h)
+ CAMERA_CLOCKS = 8       # HAKIOS_CAMERA_CLOCKS (the same)
+ # where camcc has what the camera's driver switches (offsets in it, and the GCC's camera clocks in the GCC):
+ # one each, and a list each of the MCLKs and of the CSI receivers' clocks
+@@ -101,7 +102,7 @@ SOC_SCHEMA = {
+              'ee': (int, False), 'channel_map': (int, False), 'bus': (int, False)},
+     'adreno': {'gpu': (int, True), 'gmu': (int, True), 'gpucc': (int, True), 'cx_misc': (int, True), 'rscc': (int, True),
+                'smmu': (int, True), 'pdc': (int, True), 'qfprom': (int, True), 'tsens': (int, False)},
+-    'pins': {'tlmm': (int, True)},
++    'pins': {'tlmm': (int, True), 'tile_bases': ([int], False), 'pin_tiles': ([int], False)},
+     'smmu': {'apps': (int, True), 'audio_stream': ([int], False), 'wifi_stream': ([int], False),
+              'camera_stream': ([int], False)},
+     'camera': {'camcc': (int, True), 'ife': (int, True), 'csid': (int, True), 'csiphy': (int, True),
+@@ -630,6 +631,21 @@ def load_soc(path, problems):
+         if any(not 0 <= v < 0x100000 or v & 3 for v in offsets):
+             problems.add(f'{shown(path)} [camera]', 'the clocks\' places are registers\' offsets in their clock controller: '
+                          'multiples of 4, below 0x100000')
++    pins = data.get('pins')
++    if isinstance(pins, dict):
++        bases, tiles = pins.get('tile_bases'), pins.get('pin_tiles')
++        if (bases is None) != (tiles is None):
++            problems.add(f'{shown(path)} [pins]', 'tile-bases and pin-tiles go together: a pin controller in tiles has both, one of a block neither')
++        elif isinstance(bases, list) and isinstance(tiles, list):
++            if not 1 <= len(bases) <= TLMM_TILES:
++                problems.add(f'{shown(path)} [pins]', f'tile-bases: up to {TLMM_TILES} tiles, each tile\'s base')
++            elif len(tiles) > 256:
++                problems.add(f'{shown(path)} [pins]', 'pin-tiles: up to 256 pins, one tile index for each GPIO from 0')
++            else:
++                for pin, tile in enumerate(tiles):
++                    if not 0 <= tile < len(bases):
++                        problems.add(f'{shown(path)} [pins]', f'pin-tiles: GPIO {pin} is in tile {tile} of {len(bases)}')
++                        break
+     smmu = data.get('smmu')
+     if isinstance(smmu, dict):
+         for key in ('audio_stream', 'wifi_stream', 'camera_stream'):
+@@ -1056,7 +1072,9 @@ def table_text(socs, boards):
+                     '\t\t},']
+         pins = soc.get('pins')
+         if pins:
+-            out.append(f'\t\t.pins = {{ .tlmm = {pins["tlmm"]:#010x} }},')
++            tiles = (f', .tiles = {len(pins["tile_bases"])}, .tile_base = {{ {", ".join(f"{v:#010x}" for v in pins["tile_bases"])} }}, '
++                     f'.pin_tile = {{ {", ".join(str(v) for v in pins["pin_tiles"])} }}') if pins.get('tile_bases') else ''
++            out.append(f'\t\t.pins = {{ .tlmm = {pins["tlmm"]:#010x}{tiles} }},')
+         camera = soc.get('camera')
+         if camera:
+             out += ['\t\t.camera = {',
+diff --git a/tools/devicetree.py b/tools/devicetree.py
+index 6b19a087..374c95ed 100644
+--- a/tools/devicetree.py
++++ b/tools/devicetree.py
+@@ -374,9 +374,9 @@ def from_dts(text, panel=None):
+             tiles = [name for name in strings(node.props.get('reg-names')) if name in ('north', 'south', 'east', 'west', 'center')]
+             if tiles:
+                 # (Linux's pinctrl drivers of such a chip give each pin the tile it is in: GPIO n is not 0x1000 n into one)
+-                notes.append(f'the pin controller {node.name} has its pins in tiles ({", ".join(tiles)}): pins {{ }} and '
+-                             'board/tlmm.h know one block, GPIO n 0x1000 n into it, so pins { } is left out, and the part '
+-                             'drivers that drive pins are not for this chip yet (Documentation/chipsets.md)')
++                notes.append(f'the pin controller {node.name} has its pins in tiles ({", ".join(tiles)}): pins {{ }} needs '
++                             'each tile\'s base (tile-bases) and the tile of each pin (pin-tiles), which the tree does not say '
++                             '(Linux\'s pinctrl-CODENAME.c does), so pins { } is left out (Documentation/chipsets.md)')
+             elif len(reg) in (2, 4):              # one cell an address, or two
+                 base, size = (reg[0], reg[1]) if len(reg) == 2 else (reg[0] << 32 | reg[1], reg[2] << 32 | reg[3])
+                 # the vendor's trees give the whole 16 MiB block, in which the pins begin 1 MiB in; Linux's
+diff --git a/workbench/README.md b/workbench/README.md
+index 064f2944..2231e2f1 100644
+--- a/workbench/README.md
++++ b/workbench/README.md
+@@ -49,6 +49,7 @@ installed is left out, and said.
+ | `qcom_icc_test.c` | The SoC's bus votes as the drivers share them (`board/qcom_icc.h`), against a command database built in the test and the model of the sequencer's first slot set | A bus clock manager found with its unit, width and domain (none without them); what parts need counted into its units as Linux's `bcm-voter.c` counts it -- the largest average and peak, a small demand never 0, 14 bits at most, a manager switched by its mask, one kept alive; the commands sorted by domain, each domain's last with the commit; the memory's vote as `ddr.c` casts it, the same commands, and given back as no request; a manager not found refusing the request; a vote unanswered held to be in force; a busy slot set, nothing sent. |
+ | `qcom_vreg_test.c` | The SoC's supplies as the drivers share them (`board/qcom_vreg.h`), against a command database built in the test, the model of the sequencer's first slot set and the model of the PMIC arbiter | A regulator found only among regulators, on at its voltage (rounded up to its kind's step) in its mode -- voltage, mode, enable in one request -- and given back, its enable alone to 0 as Linux leaves it; a rail at the place of the first level at or above the one asked, CX and MX in one request; a voltage outside a regulator's range, a mode there is not, a level past a rail's top or a seventeenth write refusing the whole request, nothing sent; a vote unanswered held to be in force until RPMh says it is withdrawn; a busy slot set, nothing sent and nothing voted. A PMIC's regulator over SPMI (the model of the arbiter beside the sequencer's): read as it is, its set point in one transfer, its mode, on and waited for until ready, and put back as found; a set point outside its range, a peripheral that is no regulator or a channel that is not ours refused, nothing written; one never ready said after a bounded wait. |
+ | `tlmm_test.c` | The SoC's pins as the part drivers share them (`board/tlmm.h`), against a model of the pin controller | What is written into a pin's configuration; an output has its level before it drives; only the pin asked for is touched; pins at another address. |
++| `tlmm_tiles_test.c` | A SoC whose pins are in tiles (SM8150: `pins { tile-bases, pin-tiles }`) through `board/tlmm.h`, against the model of the pin controller with its tiles | Each pin's registers in its own tile, 0x1000 n into it (GPIO 98 at `0x03d62000`); each tile mapped once; the Duo's touch pins written where they are, none in another tile; a SoC of one block unchanged. |
+ | `i2c_gpio_test.c` | I2C by hand on two of the SoC's pins as the part drivers share it (`board/i2c_gpio.h`), against the model of the pins with a device on the two lines that speaks I2C | A register written and several read back; bytes of every shape both ways; nobody at the address; a bus that is not at rest is not taken; a device cut off in the middle of a byte is clocked out of it; a device that holds the clock; a line is never driven high; the pins are given back as found; registers read and written in one call each (`i2c_gpio_read_regs()`, `_write_regs()`), a value not acknowledged and nobody there each false, nothing clocked out after an address unanswered, values left as they were. |
+ | `smem_test.c` | The reading of the processors' shared memory that the drivers share (`board/smem.h`, and an SMP2P item's words of `board/smp2p.h`), against areas built in the test | The partition of two processors and the global one; items from both ends of a partition, each where its bytes are; headers that say wrong things of themselves (a partition over the table, free space past the end, an item longer than its partition) are not followed outside the area. |
+ | `glink_queue_test.c` | The arithmetic of GLINK's two queues that the drivers share (`board/glink_queue.h`) | How much is unread and how much room there is; bytes put in and taken out around a queue's end; marks the other processor wrote nonsense into never lead outside the queue; how long a message is, with counts that 32 bits would wrap. |
+diff --git a/workbench/boards_test.py b/workbench/boards_test.py
+index 94baceb1..d0bd3b8c 100755
+--- a/workbench/boards_test.py
++++ b/workbench/boards_test.py
+@@ -916,6 +916,25 @@ class Generate(Sandbox):
+         listed = re.findall(r'^\t\{ "(\w+)", "camera-[\w-]+\.tab"', driver, re.M)
+         self.assertEqual(tuple(listed), boards.CAMERA_CHIPS)
+ 
++    def test_pins_in_tiles_hold_together_and_the_table_carries_them(self):
++        # SM8150's tiles (west, east, north, south); GPIO 0 to 3 in the south one, 4 in the east one
++        self.soc('\tthermal {', '\tpins {\n\t\ttlmm = <0x3d00000>;\n\t\ttile-bases = <0x3100000 0x3500000 0x3900000 0x3d00000>;\n'
++                 '\t\tpin-tiles = <3 3 3 3 1>;\n\t};\n\tthermal {')
++        self.assertEqual(self.problems(), '')
++        table = boards.table_text(*boards.load())
++        self.assertIn('.pins = { .tlmm = 0x03d00000, .tiles = 4, .tile_base = { 0x03100000, 0x03500000, 0x03900000, 0x03d00000 }, '
++                      '.pin_tile = { 3, 3, 3, 3, 1 } },', table)
++        self.soc('pin-tiles = <3 3 3 3 1>;', 'pin-tiles = <3 3 3 4 1>;')
++        self.assertIn('pin-tiles: GPIO 3 is in tile 4 of 4', self.problems())
++        self.soc('\t\tpin-tiles = <3 3 3 4 1>;\n', '')
++        self.assertIn('tile-bases and pin-tiles go together', self.problems())
++        self.soc('\t\ttile-bases = <0x3100000 0x3500000 0x3900000 0x3d00000>;\n', '\t\tpin-tiles = <0 0>;\n')
++        self.assertIn('tile-bases and pin-tiles go together', self.problems())
++        self.soc('\t\tpin-tiles = <0 0>;\n', '\t\ttile-bases = <1 2 3 4 5 6 7 8 9>;\n\t\tpin-tiles = <0>;\n')
++        self.assertIn('tile-bases: up to 8 tiles', self.problems())
++        self.soc('\t\ttile-bases = <1 2 3 4 5 6 7 8 9>;\n\t\tpin-tiles = <0>;\n', '\t\ttile-bases = <0x3100000>;\n\t\tpin-tiles = <' + '0 ' * 257 + '>;\n')
++        self.assertIn('pin-tiles: up to 256 pins', self.problems())
++
+     def test_part_drivers_need_the_pins_and_the_table_carries_them(self):
+         self.board('"cpufreq-epss"', '"cpufreq-epss", "haptic-aw86927", "touch-goodix"')
+         said = self.problems()
+@@ -1446,8 +1465,8 @@ class DeviceTree(Sandbox):
+                                             '<0 0x03900000 0 0x300000>, <0 0x03d00000 0 0x300000>; '
+                                             'reg-names = "east", "north", "south"; gpio-controller; }; }; };')
+         self.assertNotIn('pins', soc)
+-        self.assertIn('the pin controller pinctrl@3400000 has its pins in tiles (east, north, south): pins { } and '
+-                      'board/tlmm.h know one block', '\n'.join(notes))
++        self.assertIn('the pin controller pinctrl@3400000 has its pins in tiles (east, north, south): pins { } needs '
++                      'each tile\'s base (tile-bases)', '\n'.join(notes))
+         # one block, as Linux's trees of the later chips have it: taken
+         soc, _, notes = devicetree.from_dts('/ { soc { #address-cells = <2>; #size-cells = <2>; pinctrl@f100000 { '
+                                             'compatible = "qcom,sm0280-tlmm"; reg = <0 0x0f100000 0 0x300000>; '
+diff --git a/workbench/run.sh b/workbench/run.sh
+index 0bb89f97..4ddbfe80 100755
+--- a/workbench/run.sh
++++ b/workbench/run.sh
+@@ -144,7 +144,7 @@ scenarios() {
+ 		timeout 120 $runner "$binary" "$scenario" || failed=1
+ 	done
+ }
+-for test in bt_uart_test bt_hci_test bt_qca_test bt_queue_test bt_host_test bt_wcn6750_test loader_test loader_window_test loader_download_test loader_dsu_test loader_log_partition_test loader_own_partition_test board_test drivers_list_test touch_goodix_wiring_test touch_fts_wiring_test touch_fts_read_test touch_goodix_poll_test touch_reports_test touch_fts_reports_test touch_fts_thread_test touch_ft5x06_test geni_se_test geni_i2c_test geni_uart_test geni_spi_test spmi_test cmd_db_test rpmh_test tlmm_test qcom_cc_test qcom_pll_test qcom_vreg_test qcom_icc_test i2c_gpio_test smem_test glink_queue_test qrtr_frame_test mdt_test ipc_test backlight_driver_test thermal_driver_test cpufreq_driver_test ddr_driver_test buttons_driver_test rtc_driver_test torch_driver_test battery_driver_test plug_watch_test haptic_driver_test imu_driver_test adreno_driver_test cell_driver_test mpss_driver_test nas_test loc_xtra_test speaker_driver_test scmi_perf_test audio_device_test station_test apple80211_test lx_test camera_wiring_test camera_driver_test sound_driver_test wifi_driver_test mic_driver_test adsp_driver_test sparse_driver_test ufs_driver_test ufs_whitelist_test ufs_native_read_test input_queue_test guard_test gic_v3_irq_test psci_smp_test a64emu_test user_exception_trace_test memory_floor_test sandbox_blastdoor_test drivers_kconfig_test orientation_test sensor_axes_test sensors_test lsm6dso_test bmi160_test example_led_test; do
++for test in bt_uart_test bt_hci_test bt_qca_test bt_queue_test bt_host_test bt_wcn6750_test loader_test loader_window_test loader_download_test loader_dsu_test loader_log_partition_test loader_own_partition_test board_test drivers_list_test touch_goodix_wiring_test touch_fts_wiring_test touch_fts_read_test touch_goodix_poll_test touch_reports_test touch_fts_reports_test touch_fts_thread_test touch_ft5x06_test geni_se_test geni_i2c_test geni_uart_test geni_spi_test spmi_test cmd_db_test rpmh_test tlmm_test tlmm_tiles_test qcom_cc_test qcom_pll_test qcom_vreg_test qcom_icc_test i2c_gpio_test smem_test glink_queue_test qrtr_frame_test mdt_test ipc_test backlight_driver_test thermal_driver_test cpufreq_driver_test ddr_driver_test buttons_driver_test rtc_driver_test torch_driver_test battery_driver_test plug_watch_test haptic_driver_test imu_driver_test adreno_driver_test cell_driver_test mpss_driver_test nas_test loc_xtra_test speaker_driver_test scmi_perf_test audio_device_test station_test apple80211_test lx_test camera_wiring_test camera_driver_test sound_driver_test wifi_driver_test mic_driver_test adsp_driver_test sparse_driver_test ufs_driver_test ufs_whitelist_test ufs_native_read_test input_queue_test guard_test gic_v3_irq_test psci_smp_test a64emu_test user_exception_trace_test memory_floor_test sandbox_blastdoor_test drivers_kconfig_test orientation_test sensor_axes_test sensors_test lsm6dso_test bmi160_test example_led_test; do
+ 	source=$HERE/$test.c
+ 	[ -f "$source" ] || source=$EXAMPLES/$test.c
+ 	echo "== $test (host${SANITIZE[0]:+, sanitizers})"
+diff --git a/workbench/tlmm_model.h b/workbench/tlmm_model.h
+index fa2ca6ca..ebcbf35e 100644
+--- a/workbench/tlmm_model.h
++++ b/workbench/tlmm_model.h
+@@ -1,7 +1,9 @@
+ /*
+  * A model of the SoC's pin controller (TLMM): a configuration and a level register for each of 256
+- * pins, where a test says they are. For the tests of what drives pins: a write outside a pin's two
+- * registers is counted, and so is a pin made an output before anybody said which level it is to have.
++ * pins, where a test says they are: one block (tlmm_model_at), or tiles, each pin in its own and
++ * GPIO n's registers 0x1000 n into it (tlmm_model_tiles). For the tests of what drives pins: a write
++ * outside a pin's two registers is counted, one in another tile than the pin's too, and so is a pin made
++ * an output before anybody said which level it is to have.
+  */
+ #ifndef TLMM_MODEL_H
+ #define TLMM_MODEL_H
+@@ -10,8 +12,12 @@
+ #include <stdint.h>
+ 
+ #define PINS            256
++#define MODEL_TILES     8
+ static struct {
+ 	uint32_t base;
++	uint32_t tile_base[MODEL_TILES];
++	unsigned tiles;                 /* 0: one block at base */
++	uint8_t pin_tile[PINS];
+ 	uint32_t cfg[PINS], io[PINS];
+ 	bool input[PINS];               /* what is outside on the pin */
+ 	unsigned reads, writes, elsewhere;
+@@ -20,12 +26,29 @@ static struct {
+ 	void (*after_write)(void);      /* for a test with something on the pins: called when a pin's registers changed */
+ } model;
+ 
++/* the pin whose registers ADDRESS is in, times 8, plus 4 for its level register; -1: none of a pin's */
++static inline int
++tlmm_model_pin(vm_offset_t address)
++{
++	for (unsigned t = 0; t < (model.tiles ? model.tiles : 1); t++) {
++		uint32_t base = model.tiles ? model.tile_base[t] : model.base, offset = (uint32_t)(address - base);
++		uint32_t pin = offset / 0x1000, reg = offset % 0x1000;
++
++		if (address < base || pin >= PINS) {
++			continue;
++		}
++		return (reg == 0 || reg == 4) && (model.tiles == 0 || model.pin_tile[pin] == t) ? (int)(pin * 8 + reg) : -1;
++	}
++	return -1;
++}
++
+ static inline uint32_t
+ tlmm_model_rd(vm_offset_t address)
+ {
+-	uint32_t offset = (uint32_t)(address - model.base), pin = offset / 0x1000, reg = offset % 0x1000;
++	int at = tlmm_model_pin(address);
++	uint32_t pin = (uint32_t)at / 8, reg = (uint32_t)at % 8;
+ 
+-	if (address < model.base || pin >= PINS || (reg != 0 && reg != 4)) {
++	if (at < 0) {
+ 		model.elsewhere++;
+ 		return 0;
+ 	}
+@@ -36,9 +59,10 @@ tlmm_model_rd(vm_offset_t address)
+ static inline void
+ tlmm_model_wr(vm_offset_t address, uint32_t value)
+ {
+-	uint32_t offset = (uint32_t)(address - model.base), pin = offset / 0x1000, reg = offset % 0x1000;
++	int at = tlmm_model_pin(address);
++	uint32_t pin = (uint32_t)at / 8, reg = (uint32_t)at % 8;
+ 
+-	if (address < model.base || pin >= PINS || (reg != 0 && reg != 4)) {
++	if (at < 0) {
+ 		model.elsewhere++;
+ 		return;
+ 	}
+@@ -62,9 +86,24 @@ static inline void
+ tlmm_model_at(uint32_t base)
+ {
+ 	model.base = base;
++	model.tiles = 0;
+ 	for (unsigned i = 0; i < PINS; i++) {
+ 		model.wanted[i] = -1;
+ 	}
+ }
+ 
++/* the pins in N tiles at BASES, pin i in tile TILE_OF[i] (COUNT pins), nothing asked of any yet */
++static inline void
++tlmm_model_tiles(const uint32_t *bases, unsigned n, const uint8_t *tile_of, unsigned count)
++{
++	tlmm_model_at(0);
++	model.tiles = n;
++	for (unsigned t = 0; t < n && t < MODEL_TILES; t++) {
++		model.tile_base[t] = bases[t];
++	}
++	for (unsigned i = 0; i < count && i < PINS; i++) {
++		model.pin_tile[i] = tile_of[i];
++	}
++}
++
+ #endif /* TLMM_MODEL_H */
+diff --git a/workbench/tlmm_tiles_test.c b/workbench/tlmm_tiles_test.c
+new file mode 100644
+index 00000000..7c21aec6
+--- /dev/null
++++ b/workbench/tlmm_tiles_test.c
+@@ -0,0 +1,135 @@
++/*
++ * A SoC whose pins are in tiles (soc: pins { tile-bases, pin-tiles }), as drivers/board/tlmm.h reaches
++ * them: each pin's two registers in its own tile, 0x1000 n into it (n the pin's own number, as in
++ * Linux's pinctrl-msm.c), each tile mapped once, and a SoC of one block as before. The tiles are
++ * SM8150's (Linux's pinctrl-sm8150.c and sm8150.dtsi): GPIO 0, 1, 3 and 98 to 101 are in its south tile.
++ *
++ *   tlmm_tiles_test SCENARIO
++ */
++#include "fakekernel.h"
++
++#include "tlmm_model.h"
++
++static uint32_t rd(vm_offset_t address) { return tlmm_model_rd(address); }
++static void wr(vm_offset_t address, uint32_t value) { tlmm_model_wr(address, value); }
++
++static unsigned maps;
++vm_offset_t ml_io_map(vm_offset_t phys, vm_size_t size __unused) { maps++; return phys; }
++
++#include "board/board.h"
++
++static struct hakios_board soc;
++const struct hakios_board *hakios_board(void) { return &soc; }
++
++#define KERNEL 1
++static vm_offset_t tlmm;
++#define HAKIOS_TLMM tlmm
++#include "board/tlmm.h"
++
++static int failures;
++#define CHECK(cond, ...) do { if (!(cond)) { failures++; fprintf(stderr, "FAIL %s:%d: %s: ", __FILE__, __LINE__, #cond); \
++	fprintf(stderr, __VA_ARGS__); fprintf(stderr, "\n"); } } while (0)
++
++#define WEST    0x03100000u
++#define EAST    0x03500000u
++#define NORTH   0x03900000u
++#define SOUTH   0x03d00000u
++#define HAKIOS_TLMM_TEST_BASE 0x0f100000u
++
++static void
++sm8150(void)
++{
++	static const uint8_t tiles[] = {        /* GPIO 0 to 174: 0 west, 1 east, 2 north, 3 south */
++		3, 3, 3, 3, 3, 3, 3, 3, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2,
++		2, 2, 2, 3, 2, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3,
++		3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 2, 2, 2, 2, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 2, 2, 2,
++		0, 0, 0, 0, 0, 0, 0, 0, 0, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 0, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3,
++		3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 2, 2, 2, 2, 2,
++	};
++	static const uint32_t bases[] = { WEST, EAST, NORTH, SOUTH };
++
++	memset(&soc, 0, sizeof(soc));
++	soc.pins.tlmm = SOUTH;                  /* GPIO 0's registers, as for a SoC of one block */
++	soc.pins.tiles = 4;
++	memcpy(soc.pins.tile_base, bases, sizeof(bases));
++	memcpy(soc.pins.pin_tile, tiles, sizeof(tiles));
++	tlmm_model_tiles(bases, 4, tiles, sizeof(tiles));
++	tlmm = 0xdead0000;                      /* the one-block mapping: not to be used for a SoC in tiles */
++}
++
++static vm_offset_t gpio_cfg_phys(unsigned pin) { return GPIO_CFG(pin); }
++static vm_offset_t gpio_io_phys(unsigned pin) { return GPIO_IO(pin); }
++
++/* where each pin's registers are: in its tile, at its own number's offset */
++static void
++addresses(void)
++{
++	sm8150();
++	CHECK(gpio_cfg_phys(0) == 0x03d00000, "GPIO 0: %#lx", (unsigned long)gpio_cfg_phys(0));
++	CHECK(gpio_cfg_phys(1) == 0x03d01000, "GPIO 1: %#lx", (unsigned long)gpio_cfg_phys(1));
++	CHECK(gpio_cfg_phys(98) == 0x03d62000, "GPIO 98: %#lx", (unsigned long)gpio_cfg_phys(98));
++	CHECK(gpio_cfg_phys(101) == 0x03d65000, "GPIO 101: %#lx", (unsigned long)gpio_cfg_phys(101));
++	CHECK(gpio_io_phys(98) == 0x03d62004, "GPIO 98's level: %#lx", (unsigned long)gpio_io_phys(98));
++	CHECK(gpio_cfg_phys(21) == EAST + 0x15000, "GPIO 21, east: %#lx", (unsigned long)gpio_cfg_phys(21));
++	CHECK(gpio_cfg_phys(8) == NORTH + 0x8000, "GPIO 8, north: %#lx", (unsigned long)gpio_cfg_phys(8));
++	CHECK(gpio_cfg_phys(105) == WEST + 0x69000, "GPIO 105, west: %#lx", (unsigned long)gpio_cfg_phys(105));
++	CHECK(maps == 4, "each tile mapped once: %u", maps);
++}
++
++/* the touch controller's pins on the Duo, driven through tlmm.h: each write lands on its pin */
++static void
++touch_pins(void)
++{
++	sm8150();
++	gpio_configure(1, 0, PULL_DOWN, 2, false);
++	gpio_output(0, false, PULL_NONE, 2);
++	for (unsigned pin = 98; pin <= 101; pin++) {
++		gpio_configure(pin, 2, PULL_NONE, 6, false);
++	}
++	gpio_configure(3, 0, PULL_UP, 2, false);
++	CHECK(model.cfg[1] == 1u, "GPIO 1 pulled down: %#x", model.cfg[1]);
++	CHECK(model.cfg[0] == 1u << 9 && model.io[0] == 0, "GPIO 0 an output, low: %#x %#x", model.cfg[0], model.io[0]);
++	CHECK(model.cfg[98] == (2u << 2 | 2u << 6) && model.cfg[101] == (2u << 2 | 2u << 6), "the SPI pins, function 2: %#x", model.cfg[98]);
++	CHECK(model.cfg[3] == 3u, "GPIO 3 pulled up: %#x", model.cfg[3]);
++	CHECK(model.drove_wrong == 0, "no pin drove before its level was said");
++	/* the model counts no access outside a pin's two registers, nor one in another tile than the pin's */
++	CHECK(model.elsewhere == 0, "%u accesses elsewhere", model.elsewhere);
++}
++
++/* a SoC without tiles is unchanged: one block, GPIO n 0x1000 n into it, nothing mapped by tlmm.h */
++static void
++single_block(void)
++{
++	memset(&soc, 0, sizeof(soc));
++	soc.pins.tlmm = HAKIOS_TLMM_TEST_BASE;
++	tlmm_model_at(HAKIOS_TLMM_TEST_BASE);
++	tlmm = HAKIOS_TLMM_TEST_BASE;
++	CHECK(gpio_cfg_phys(17) == HAKIOS_TLMM_TEST_BASE + 0x1000 * 17, "GPIO 17: %#lx", (unsigned long)gpio_cfg_phys(17));
++	gpio_set(17, true);
++	CHECK(model.io[17] == 2 && model.elsewhere == 0, "GPIO 17 high: %#x", model.io[17]);
++	CHECK(maps == 0, "nothing mapped: %u", maps);
++}
++
++int
++main(int argc, char **argv)
++{
++	static const struct { const char *name; void (*run)(void); } scenarios[] = {
++		{ "addresses", addresses }, { "touch_pins", touch_pins }, { "single_block", single_block },
++	};
++
++	if (argc < 2) {
++		for (unsigned i = 0; i < sizeof(scenarios) / sizeof(scenarios[0]); i++) {
++			printf("%s\n", scenarios[i].name);
++		}
++		return 0;
++	}
++	for (unsigned i = 0; i < sizeof(scenarios) / sizeof(scenarios[0]); i++) {
++		if (strcmp(argv[1], scenarios[i].name) == 0) {
++			scenarios[i].run();
++			fprintf(stderr, "%-20s %s\n", argv[1], failures ? "FAILED" : "ok");
++			return failures ? 1 : 0;
++		}
++	}
++	fprintf(stderr, "no scenario %s\n", argv[1]);
++	return 2;
++}

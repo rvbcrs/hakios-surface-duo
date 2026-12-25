@@ -1,0 +1,53 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: rvbcrs <11782065+rvbcrs@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 20:45:19 +0100
+Subject: [PATCH 39/48] apfs-rw: the last commit of a run does not wait for a
+ quiet system
+
+apfs_rw_sync_all() committed until no volume had changes. A system that
+still runs changes something before a commit is through: "oem stop" on a
+Surface Duo took five minutes, with every page pushed over and over. Each
+volume is committed once now, with what changed up to then.
+---
+ fs/apfs/apfs_rw.c | 21 ++++++++++-----------
+ 1 file changed, 10 insertions(+), 11 deletions(-)
+
+diff --git a/fs/apfs/apfs_rw.c b/fs/apfs/apfs_rw.c
+index 5991db82..fa21f135 100644
+--- a/fs/apfs/apfs_rw.c
++++ b/fs/apfs/apfs_rw.c
+@@ -2565,24 +2565,23 @@ apfs_rw_sync(mount_t mp, __unused int waitfor, __unused vfs_context_t ctx)
+ void
+ apfs_rw_sync_all(void)
+ {
+-	for (;;) {
++	/*
++	 * Each volume once, what changed up to now. Not "until nothing is changed": the system still runs and changes
++	 * something before a commit is through, and the end of a run waited for that for five minutes on a phone.
++	 */
++	for (unsigned n = 0;; n++) {
+ 		struct apfs_rwmount *rm;
+-		bool any = false;
++		unsigned i = 0;
+ 
+ 		lck_mtx_lock(&apfs_rw_list_lock);
+-		for (rm = apfs_rw_mounts; rm != NULL; rm = rm->rm_next) {
+-			if (rm->rm_dirty && !rm->rm_broken) {
+-				any = true;
+-				break;
+-			}
++		for (rm = apfs_rw_mounts; rm != NULL && i < n; rm = rm->rm_next) {
++			i++;
+ 		}
+ 		lck_mtx_unlock(&apfs_rw_list_lock);
+-		if (!any) {
+-			return;
+-		}
+-		if (rw_commit(rm, true) != 0) {
++		if (rm == NULL) {
+ 			return;
+ 		}
++		(void)rw_commit(rm, true);
+ 	}
+ }
+ 

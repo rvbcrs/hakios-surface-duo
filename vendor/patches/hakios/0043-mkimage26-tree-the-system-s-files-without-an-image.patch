@@ -1,0 +1,41 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: rvbcrs <11782065+rvbcrs@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 22:58:10 +0100
+Subject: [PATCH 43/48] mkimage26: --tree, the system's files without an image
+
+For a builder that makes its own image of them: no image of 4.7 GB that is thrown away, and no end with an
+error where that image is past one fastboot download.
+---
+ darwin/tools/mkimage26.py | 5 ++++-
+ 1 file changed, 4 insertions(+), 1 deletion(-)
+
+diff --git a/darwin/tools/mkimage26.py b/darwin/tools/mkimage26.py
+index 2b27e01a..7995aa97 100644
+--- a/darwin/tools/mkimage26.py
++++ b/darwin/tools/mkimage26.py
+@@ -5,6 +5,7 @@ pacstrip rewrote (darwin26/dyld-strip).
+ 
+ usage: [IOS=DIR] [WALLPAPER=COLOUR] [METAL=1] mkimage26.py [--min | --prune] [--metal] OUT.apfs      (IOS: the unpacked IPSW, default ios27 beside the
+                                                               repository; darwin/tools/unpack.sh)
++       [WORK=DIR] mkimage26.py [--min | --prune] [--metal] --tree      the files alone, in WORK: no image
+ 
+   --min   only what proves the user space runs: launchd, dyld, the cache and a few programs of /bin
+           and /usr/bin; the rest of the system is left out
+@@ -564,7 +565,7 @@ def main():
+     PRUNE = '--prune' in sys.argv
+     METAL = '--metal' in sys.argv
+     out = [a for a in sys.argv[1:] if not a.startswith('--')]
+-    if len(out) != 1:
++    if len(out) != ('--tree' not in sys.argv):
+         sys.exit(__doc__)
+     if os.environ.get('WALLPAPER', 'stock') != 'stock':
+         wallpaper_identifier(os.environ['WALLPAPER'])               # (a wrong name stops the build here, not after it)
+@@ -679,6 +680,8 @@ def main():
+             print(f'mkimage26: SAPD_DIR={sapd_dir} has no sapd-ios/sap-cache; sapd left out', file=sys.stderr)
+     print(f'mkimage26: {len(chosen)} files ({stripped} arm64e Mach-Os rewritten by pacstrip), {lprojs} empty English '
+           f'.lproj directories, cache from {CACHE}')
++    if not out:
++        return
+     subprocess.run([sys.executable, APFS, '-z', '-o', out[0], 'System=' + WORK], check=True)
+     if os.path.getsize(out[0]) > 0xffffffff:
+         if not METAL:

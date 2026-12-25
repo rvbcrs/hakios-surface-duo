@@ -1,0 +1,295 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: rvbcrs <11782065+rvbcrs@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 19:12:41 +0100
+Subject: [PATCH 36/48] init: chronod's state is not kept on the data volume of
+ the flash
+
+With /private/var on the flash (var_apfs=1) the last boot's
+mobile/Library/chronod came back at every start. SpringBoard's main
+thread could then stand for ever in a synchronous call to chronod, which
+itself waited for bluetoothd: the boot spinner and no lock screen, 4 of 8
+starts on a Surface Duo. var_store.c leaves that directory out for the
+same picture; init now deletes it before launchd starts. The widgets are
+made again.
+
+After it: 8 of 8 starts to the lock screen.
+---
+ init/init.c           | 78 ++++++++++++++++++++++++++++++++++
+ workbench/init_test.c | 97 +++++++++++++++++++++++++++++++++++++++++--
+ 2 files changed, 172 insertions(+), 3 deletions(-)
+
+diff --git a/init/init.c b/init/init.c
+index e3494831..169ca22c 100644
+--- a/init/init.c
++++ b/init/init.c
+@@ -1059,6 +1059,7 @@ static int host_rtc_offset_known;
+ #define VAR_APFS_MOVED  "/private/var/.hakios-var-moved"
+ #define MG_CACHE        "/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.mobilegestaltcache/Library/Caches/" \
+                         "com.apple.MobileGestalt.plist"
++#define CHRONOD_STATE   "/private/var/mobile/Library/chronod"
+ /* which system image this is (mkimage26 writes a new UUID into each), and which one LaunchServices' database was made under */
+ #define IMAGE_ID        "/System/Library/CoreServices/HakiosImageID"
+ #define IMAGE_ID_KEPT   "/private/var/db/hakios-image-id"
+@@ -1492,6 +1493,82 @@ launchservices_for_this_image(void)
+ 	}
+ }
+ 
++/*
++ * PATH (a buffer of SIZE bytes, left as it was) deleted with everything under it, no symbolic link followed and no
++ * more than DEPTH directories down: how many names went. Names go while the directory is read, which may pass others
++ * over: it is read again until a turn deletes nothing.
++ */
++static unsigned
++remove_tree(char *path, size_t size, unsigned depth)
++{
++	const size_t length = strlen(path);
++	unsigned count = 0, gone;
++	struct stat st;
++
++	if (lstat(path, &st) != 0) {
++		return 0;
++	}
++	if ((st.st_mode & S_IFMT) != S_IFDIR) {
++		return unlink(path) == 0;
++	}
++	if (depth == 0) {
++		return 0;
++	}
++	do {
++		char buf[2048] __attribute__((aligned(8)));
++		off_t position = 0;
++		ssize_t n;
++		int fd = open(path, O_RDONLY | O_DIRECTORY, 0);
++
++		gone = 0;
++		if (fd < 0) {
++			break;
++		}
++		while ((n = getdirentries(fd, buf, sizeof(buf), &position)) > 0) {
++			for (ssize_t at = 0; at < n;) {
++				const struct dirent *entry = (const struct dirent *)(buf + at);
++				const size_t name = strlen(entry->d_name);
++
++				if (entry->d_reclen == 0) {
++					break;          /* (a record that leads nowhere) */
++				}
++				at += entry->d_reclen;
++				if (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0 || length + 1 + name + 1 > size) {
++					continue;
++				}
++				path[length] = '/';
++				memcpy(path + length + 1, entry->d_name, name + 1);
++				gone += remove_tree(path, size, depth - 1);
++				path[length] = 0;
++			}
++		}
++		close(fd);
++		count += gone;
++	} while (gone != 0);
++	return count + (rmdir(path) == 0);
++}
++
++/*
++ * chronod's state (the widgets' timelines) is not kept from one boot to the next. With the last boot's, SpringBoard's
++ * main thread could stand for ever in -[CHSChronoServicesConnection _subscribeToExtensions], a synchronous call to
++ * chronod, which itself waited for an answer of bluetoothd's: the boot spinner and no lock screen, 4 of 8 starts
++ * (Surface Duo, 22.12). var_store.c's SKIP has left it out since iOS 27 for the same picture; the volume on the flash
++ * keeps everything, so here it is deleted. The widgets are made again.
++ */
++static void
++forget_chronod(void)
++{
++	static char path[1024] = CHRONOD_STATE;
++	const unsigned gone = remove_tree(path, sizeof(path), 16);
++	struct stat st;
++
++	if (lstat(CHRONOD_STATE, &st) == 0) {
++		printf("  chronod's state of the last boot: %u names deleted, but it is still there\n", gone);
++	} else if (gone != 0) {
++		printf("  chronod's state of the last boot dropped (%u names): the widgets are made again\n", gone);
++	}
++}
++
+ static void
+ restore_var(void)
+ {
+@@ -1513,6 +1590,7 @@ restore_var(void)
+ 			printf("  MobileGestalt's cache of answers dropped, to be made anew from this boot's device tree\n");
+ 		}
+ 		launchservices_for_this_image();
++		forget_chronod();
+ 		return;
+ 	}
+ 	if (wanted != NULL && strcmp(wanted, "new") == 0) {
+diff --git a/workbench/init_test.c b/workbench/init_test.c
+index 095f3c96..5ebe9fb2 100644
+--- a/workbench/init_test.c
++++ b/workbench/init_test.c
+@@ -18,6 +18,7 @@
+ #define printf(...) t_printf(__VA_ARGS__)
+ #define open t_open
+ #define unlink t_unlink
++#define rmdir t_rmdir
+ #define stat(path, st) t_stat(path, st)  /* (a macro with arguments: struct stat stays what it is) */
+ #define lstat t_lstat
+ #define chown t_chown
+@@ -39,6 +40,7 @@
+ #undef printf
+ #undef open
+ #undef unlink
++#undef rmdir
+ #undef stat
+ #undef lstat
+ #undef chown
+@@ -67,6 +69,7 @@ char   *getenv(const char *name);
+ int     system(const char *command);
+ int     open(const char *path, int flags, ...);
+ int     unlink(const char *path);
++int     rmdir(const char *path);
+ int     chown(const char *path, unsigned uid, unsigned gid);
+ int     fchown(int fd, unsigned uid, unsigned gid);
+ int     chmod(const char *path, unsigned mode);
+@@ -200,6 +203,12 @@ t_open(const char *path, int flags, int mode)
+ 	return answer(open(host_path(path), host_flags(flags), mode));
+ }
+ 
++int
++t_rmdir(const char *path)
++{
++	return answer(rmdir(host_path(path)));
++}
++
+ int
+ t_unlink(const char *path)
+ {
+@@ -333,13 +342,53 @@ sysctlbyname(const char *name, void *oldp, size_t *oldlenp, const void *newp, si
+  * over, so that nothing but the length can end it) */
+ static int zero_record_armed;
+ 
++/* with this set the host's own directory is read, a few names a call, as Darwin's records */
++static int real_directories;
++long    syscall(long number, ...);
++#if defined(__x86_64__)
++#define HOST_SYS_getdents64     217
++#else
++#define HOST_SYS_getdents64     61
++#endif
++
++static ssize_t
++host_directory(int fd, char *buf, size_t size, off_t *position)
++{
++	char host[512] __attribute__((aligned(8)));     /* { u64 ino, u64 off, u16 reclen, u8 type, name } */
++	const long n = syscall(HOST_SYS_getdents64, fd, host, sizeof(host));
++	size_t out = 0;
++
++	for (long at = 0; at < n;) {
++		uint16_t length;
++		const char *name = host + at + 19;
++		struct dirent de;
++		const size_t record = (offsetof(struct dirent, d_name) + strlen(name) + 1 + 7) & ~(size_t)7;
++
++		memcpy(&length, host + at + 16, sizeof(length));
++		memset(&de, 0, sizeof(de));
++		de.d_ino = 1;
++		de.d_reclen = (uint16_t)record;
++		de.d_namlen = (uint16_t)strlen(name);
++		de.d_type = (uint8_t)host[at + 18];
++		strcpy(de.d_name, name);
++		CHECK(out + record <= size, "the records fit the buffer");
++		memcpy(buf + out, &de, record);
++		out += record;
++		at += length;
++	}
++	*position += 1;
++	return (ssize_t)out;
++}
++
+ ssize_t
+ t_getdirentries(int fd, void *buf, size_t size, off_t *position)
+ {
+ 	struct dirent de;
+ 	size_t n = offsetof(struct dirent, d_name) + 8;
+ 
+-	(void)fd;
++	if (real_directories) {
++		return host_directory(fd, buf, size, position);
++	}
+ 	if (!zero_record_armed || size < n) {
+ 		return 0;
+ 	}
+@@ -629,7 +678,7 @@ on_alarm(int number)
+ static void
+ scenario_zero_record(void)
+ {
+-	static const char *const walks[] = { "count_entries", "own_tree", "copy_tree", "graft_tree" };
++	static const char *const walks[] = { "count_entries", "own_tree", "copy_tree", "graft_tree", "remove_tree" };
+ 
+ 	mkdir(in_root("/private/var/walk"), 0755);
+ 	for (unsigned i = 0; i < sizeof(walks) / sizeof(walks[0]); i++) {
+@@ -651,9 +700,15 @@ scenario_zero_record(void)
+ 			case 2:
+ 				copy_tree("/private/var/walk", "/private/var/walk-copy", &files);
+ 				break;
+-			default:
++			case 3:
+ 				graft_tree("/private/var/walk", "/private/var/walk-graft", 1, &made, &files);
+ 				break;
++			default: {
++				char path[64] = "/private/var/walk";
++
++				remove_tree(path, sizeof(path), 4);
++				break;
++			}
+ 			}
+ 			_exit(0);
+ 		}
+@@ -1113,6 +1168,41 @@ scenario_exec(void)
+ 	unlink(in_root("/image/etc/quiet"));
+ }
+ 
++/* chronod's state deleted from the volume on the flash, all of it and nothing else */
++static void
++scenario_chronod(void)
++{
++	static const char *const dirs[] = { "/private", "/private/var", "/private/var/mobile", "/private/var/mobile/Library",
++		                            CHRONOD_STATE, CHRONOD_STATE "/a", CHRONOD_STATE "/a/b", CHRONOD_STATE "/empty",
++		                            "/private/var/mobile/Library/chronod-not", "/private/var/elsewhere" };
++	struct host_statx x;
++	char name[300];
++
++	for (unsigned i = 0; i < sizeof(dirs) / sizeof(dirs[0]); i++) {
++		mkdir(in_root(dirs[i]), 0755);
++	}
++	for (unsigned i = 0; i < 300; i++) {    /* (more names than one call reads) */
++		snprintf(name, sizeof(name), "%s/a/a widget's timeline, number %u", CHRONOD_STATE, i);
++		put_file(in_root(name), "x");
++	}
++	put_file(in_root(CHRONOD_STATE "/a/b/deep"), "x");
++	put_file(in_root("/private/var/elsewhere/kept"), "x");
++	put_file(in_root("/private/var/mobile/Library/chronod-not/kept"), "x");
++	CHECK(symlink(in_root("/private/var/elsewhere"), in_root(CHRONOD_STATE "/link")) == 0, "a link out of it");
++
++	real_directories = 1;
++	forget_calls();
++	forget_chronod();
++	CHECK(host_statx(in_root(CHRONOD_STATE), 0, &x) != 0, "chronod's state is gone");
++	CHECK(init_said("dropped (306 names)"), "and said so: %s", said);
++	CHECK(host_statx(in_root("/private/var/elsewhere/kept"), 0, &x) == 0, "what the link led to is still there");
++	CHECK(host_statx(in_root("/private/var/mobile/Library/chronod-not/kept"), 0, &x) == 0, "and the directory beside it");
++	forget_calls();
++	forget_chronod();
++	CHECK(said[0] == 0, "nothing there: nothing said: %s", said);
++	real_directories = 0;
++}
++
+ int
+ main(void)
+ {
+@@ -1141,6 +1231,7 @@ main(void)
+ 	scenario_rtc_applied();
+ 	scenario_exec();
+ 	scenario_zero_record();
++	scenario_chronod();
+ 
+ 	{
+ 		char command[700];

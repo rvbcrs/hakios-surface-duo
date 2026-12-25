@@ -1,0 +1,118 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: rvbcrs <11782065+rvbcrs@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 22:34:40 +0100
+Subject: [PATCH 10/48] pacstrip: CPA (checked pointer arithmetic) to
+ ADD/SUB/MADD/MSUB; CSSC counted
+
+The iPhone Duo's 27.2 cache has 4.75 million ADDPT/SUBPT/MADDPT words in ordinary
+code. Without the check they are ADD/SUB and MADD/MSUB, with Rm, the shift and the
+registers where those have them: ADD (shifted register) when neither Xd nor Xn is SP,
+ADD (extended register, UXTX) when one is and the shift is 0 to 4. ADDPT/SUBPT with SP
+and a shift of 5 to 7 has no one-word form and is left over (none in that cache).
+
+CSSC (ABS, CNT, CTZ, SMAX/SMIN/UMAX/UMIN, 0.68 million words) has no one-word
+equivalent on ARMv8.2: census now counts it as left over, for the kernel's emulator.
+---
+ arch/arm64/tools/pacstrip.c    | 31 +++++++++++++++++++++++++++++--
+ workbench/darwin_tools_test.py |  6 ++++++
+ 2 files changed, 35 insertions(+), 2 deletions(-)
+
+diff --git a/arch/arm64/tools/pacstrip.c b/arch/arm64/tools/pacstrip.c
+index cc026a4a..19991a27 100644
+--- a/arch/arm64/tools/pacstrip.c
++++ b/arch/arm64/tools/pacstrip.c
+@@ -39,6 +39,9 @@
+  *   PACIASPPC/PACIBSPPC, PACNBIASPPC/PACNBIBSPPC, AUTIASPPC/AUTIBSPPC #label,
+  *   AUTIASPPCR/AUTIBSPPCR Xn, PACIA171615/PACIB171615, AUTIA171615/AUTIB171615 -> NOP
+  *                                    (they sign or check LR or X17 in place: identity without PAC)
++ *   CPA (checked pointer arithmetic, ARMv9.5, 4.7 million words of the iPhone Duo's cache):
++ *   ADDPT/SUBPT Xd,Xn,Xm,LSL #a      -> ADD/SUB (shifted register); with SP: (extended register, UXTX, a <= 4)
++ *   MADDPT/MSUBPT                    -> MADD/MSUB (the same without the check)
+  * Hint-space PAC (PACIBSP, AUTIBSP, XPACLRI, *1716, ...) are NOPs on ARMv8.2 and stay. Everything
+  * else such a CPU cannot execute is counted as left over (for the kernel's EL0 emulator), per class and
+  * per image. Data words inside code sections that happen to match are rewritten too (upper bound).
+@@ -71,7 +74,7 @@
+ 
+ enum {
+ 	R_RETA, R_BRA, R_BLRA, R_BRAZ, R_BLRAZ, R_PACAUT, R_XPAC, R_PACGA,
+-	R_LDRA_LDR, R_LDRA_LDUR, R_LDRA_PRE, R_LDAPUR0, R_STLUR0, R_PLR_RET, R_PLR_NOP,
++	R_LDRA_LDR, R_LDRA_LDUR, R_LDRA_PRE, R_LDAPUR0, R_STLUR0, R_PLR_RET, R_PLR_NOP, R_CPA,
+ 	NREW
+ };
+ static const char *const rew_name[NREW] = {
+@@ -90,6 +93,7 @@ static const char *const rew_name[NREW] = {
+ 	"STLUR{B,H,W,X} #0 -> STLR",
+ 	"RETA*SPPC #label, RETA*SPPCR Xm (PAuth_LR) -> RET",
+ 	"PAC*SPPC, AUT*SPPC(R), *171615 (PAuth_LR) -> NOP",
++	"ADDPT/SUBPT, MADDPT/MSUBPT (CPA) -> ADD/SUB, MADD/MSUB",
+ };
+ 
+ /* left over: what such a CPU cannot execute and pacstrip cannot rewrite */
+@@ -97,12 +101,13 @@ struct lclass {
+ 	const char *name;
+ 	uint32_t mask, value; /* 0, 0: decided in classify() */
+ };
+-enum { L_LDRA_NOWB, L_LDRA_WB, L_RCPC2_OFF, L_LDAPURS, L_TABLE };
++enum { L_LDRA_NOWB, L_LDRA_WB, L_RCPC2_OFF, L_LDAPURS, L_CPA_SP, L_TABLE };
+ static const struct lclass left_class[] = {
+ 	{ "LDRAA/LDRAB #-4096..-264 (no LDR form)", 0, 0 },
+ 	{ "LDRAA/LDRAB ! #off outside -256..248",   0, 0 },
+ 	{ "LDAPUR/STLUR #off != 0 (RCPC2)",         0, 0 },
+ 	{ "LDAPURS* sign-extending (RCPC2)",        0, 0 },
++	{ "ADDPT/SUBPT with SP, LSL #5..7 (CPA)",   0, 0 },
+ 	{ "ERETAA/ERETAB",                 0xfffffbff, 0xd69f0bff },
+ 	{ "FJCVTZS (JSCVT)",               0xfffffc00, 0x1e7e0000 },
+ 	{ "FMLAL/FMLSL vector (FHM)",      0xbf60fc00, 0x0e20ec00 },
+@@ -126,6 +131,10 @@ static const struct lclass left_class[] = {
+ 	{ "DC CVADP",                      0xffffffe0, 0xd50b7d20 },
+ 	{ "SMMLA (I8MM)",                  0xffe0fc00, 0x4e80a400 },
+ 	{ "Apple AMX",                     0xfffffc00, 0x00201000 },
++	{ "CTZ/CNT (CSSC)",                0x7ffff800, 0x5ac01800 },
++	{ "ABS (CSSC)",                    0x7ffffc00, 0x5ac02000 },
++	{ "SMAX/UMAX/SMIN/UMIN #imm (CSSC)", 0x7ff00000, 0x11c00000 },
++	{ "SMAX/UMAX/SMIN/UMIN reg (CSSC)", 0x7fe0f000, 0x1ac06000 },
+ };
+ #define NLEFT ((int)(sizeof(left_class) / sizeof(left_class[0])))
+ 
+@@ -157,6 +166,24 @@ classify(uint32_t x, uint32_t *out)
+ 		*out = NOP;
+ 		return R_PLR_NOP;
+ 	}
++	if ((x & 0xbfe0e000u) == 0x9a002000u) {
++		/* ADDPT/SUBPT Xd|SP, Xn|SP, Xm, LSL #0..7: Rm, imm3 and the registers sit where ADD/SUB have them */
++		uint32_t sub = x & 0x40000000u;
++
++		if ((x & 31) != 31 && rn != 31) {
++			*out = (sub ? 0xcb000000u : 0x8b000000u) | (x & 0x001f1fffu);
++			return R_CPA;
++		}
++		if (((x >> 10) & 7) <= 4) {
++			*out = (sub ? 0xcb206000u : 0x8b206000u) | (x & 0x001f1fffu); /* UXTX, which takes SP */
++			return R_CPA;
++		}
++		return LEFT0 + L_CPA_SP;
++	}
++	if ((x & 0xffe00000u) == 0x9b600000u) {
++		*out = x & 0xff9fffffu; /* MADDPT/MSUBPT -> MADD/MSUB */
++		return R_CPA;
++	}
+ 	if ((x & 0xfffff81fu) == 0xdac1901eu || (x & 0xffc0001fu) == 0xf380001fu) {
+ 		*out = NOP; /* AUTIASPPCR/AUTIBSPPCR Xn, AUTIASPPC/AUTIBSPPC #label */
+ 		return R_PLR_NOP;
+diff --git a/workbench/darwin_tools_test.py b/workbench/darwin_tools_test.py
+index 65116fc8..991819e0 100644
+--- a/workbench/darwin_tools_test.py
++++ b/workbench/darwin_tools_test.py
+@@ -161,6 +161,12 @@ class Pacstrip(unittest.TestCase):
+                 '5500011f': ret, '552003bf': ret,   # RETAASPPC, RETABSPPC #label
+                 'd65f0bf0': ret, 'd65f0ffe': ret,   # RETAASPPCR x16, RETABSPPCR x30
+                 'dac19bfe': '-', 'dac1abfe': '-',   # unallocated neighbours stay
++                # CPA: ADDPT X0,X1,X2; ADDPT X3,X4,X5,LSL #7; ADDPT SP,SP,X2; SUBPT SP,X1,X2,LSL #4; MADDPT; MSUBPT
++                '9a022020': '8b020020', '9a053c83': '8b051c83', '9a0223ff': '8b2263ff', 'da02303f': 'cb22703f',
++                '9b620c20': '9b020c20', '9b628c20': '9b028c20',
++                '9a023fff': 'left',                 # ADDPT SP, SP, X2, LSL #7: no ADD takes both
++                # CSSC has no one-word form: left to the kernel's emulator
++                'dac01841': 'left', '5ac02041': 'left', '91c72041': 'left', '9ac36041': 'left',
+             }
+             out = subprocess.run([exe, 'word', *words], capture_output=True, text=True, check=True).stdout
+             got = {line.split()[0]: line.split()[1] for line in out.splitlines()}

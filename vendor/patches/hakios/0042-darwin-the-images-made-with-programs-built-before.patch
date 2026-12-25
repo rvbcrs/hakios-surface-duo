@@ -1,0 +1,186 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: rvbcrs <11782065+rvbcrs@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 22:36:46 +0100
+Subject: [PATCH 42/48] darwin: the images made with programs built before
+
+HAKIOS_PREBUILT=DIR: root26-darwin.sh and unpack.sh take our programs, pacstrip,
+unzbm and the empty data volume from DIR and call no compiler. unpack.sh also
+unpacks the ExclaveOS image of an IPSW that has one.
+---
+ darwin/README.md                 |  3 +++
+ darwin/tools/unpack.sh           | 19 ++++++++++++++-----
+ darwin/userland/env.sh           | 25 ++++++++++++++++++-------
+ darwin/userland/root26-darwin.sh |  7 ++++++-
+ 4 files changed, 41 insertions(+), 13 deletions(-)
+
+diff --git a/darwin/README.md b/darwin/README.md
+index b30ae251..8782b251 100644
+--- a/darwin/README.md
++++ b/darwin/README.md
+@@ -14,6 +14,9 @@ For the App Store catalog, use the [tested `STORE_CONF` settings and ramdisk com
+ - theos, for the iPhoneOS 16.5 SDK and `ldid`;
+ - an unpacked IPSW (`darwin/tools/unpack.sh`).
+ 
++`HAKIOS_PREBUILT=DIR` takes the place of the compiler and the SDK: `unpack.sh` and `root26-darwin.sh` then use what was
++built before (`userland/env.sh` says which files), and only the images are made.
++
+ Four older pieces of the renoir work still need the team's unpublished tree, `darwin-renoir`: `mesa26e.sh`,
+ `gl26.sh`, `root26.sh` and `boot26.py`. The "Needs" columns say which is which.
+ 
+diff --git a/darwin/tools/unpack.sh b/darwin/tools/unpack.sh
+index f4cab796..964c437a 100755
+--- a/darwin/tools/unpack.sh
++++ b/darwin/tools/unpack.sh
+@@ -4,6 +4,7 @@
+ #   DIR/rootfs/          the system volume (BuildManifest: OS)
+ #   DIR/cryptex/os/      the OS cryptex, with the dyld shared cache (Cryptex1,SystemOS)
+ #   DIR/cryptex/app/     the App cryptex (Cryptex1,AppOS)
++#   DIR/exclave/         the ExclaveOS image, where the iPhone has one (Ap,ExclaveOS)
+ #   DIR/dyld             a link to the shared cache's directory in cryptex/os
+ #   DIR/var.skel         the template of /private/var, with owners and modes (mkvarskel.py)
+ #   DIR/DeviceTree.bin   the iPhone's device tree, decoded: arch/arm64/boot/build.sh takes its identity from it
+@@ -17,7 +18,7 @@
+ # 9 GB as a disk image and 15 GB of files, and the disk never holds much more than that at once.
+ #
+ # Needs: unzip, 7z (7-Zip 23 or newer: it reads APFS), ipsw (github.com/blacktop/ipsw) for encrypted
+-# images and the device tree, cc. 7z leaves two things undone, which this finishes: files compressed
++# images and the device tree, cc (or HAKIOS_PREBUILT=DIR with unzbm in it, darwin/userland/env.sh). 7z leaves two things undone, which this finishes: files compressed
+ # with LZBITMAP (kernel/deps/build/lzbitmap/unzbm.c expands them) and symbolic links that lead out of
+ # their directory, which it writes as empty files.
+ set -euo pipefail
+@@ -31,14 +32,22 @@ IPSW=$(cd "$(dirname "$1")" && pwd)/$(basename "$1")
+ OUT=${2:-$(dirname "$IPSW")}
+ mkdir -p "$OUT"
+ OUT=$(cd "$OUT" && pwd)
+-for tool in unzip 7z ipsw cc python3; do
++HAKIOS_PREBUILT=${HAKIOS_PREBUILT:-}
++tools=(unzip 7z ipsw python3)
++[ -n "$HAKIOS_PREBUILT" ] || tools+=(cc)
++for tool in "${tools[@]}"; do
+ 	command -v $tool > /dev/null || { echo "unpack.sh: $tool is not installed" >&2; exit 1; }
+ done
+ WORK=$OUT/unpack.tmp
+ mkdir -p "$WORK"
+ trap 'rm -rf "$WORK"' EXIT
+ UNZBM=$WORK/unzbm
+-cc -O2 -w -o "$UNZBM" "$REPO/kernel/deps/build/lzbitmap/unzbm.c" "$REPO/kernel/deps/build/lzbitmap/libzbitmap.c"
++if [ -n "$HAKIOS_PREBUILT" ]; then
++	UNZBM=$(cd "$HAKIOS_PREBUILT" && pwd)/unzbm
++	[ -x "$UNZBM" ] || { echo "unpack.sh: no unzbm in $HAKIOS_PREBUILT" >&2; exit 1; }
++else
++	cc -O2 -w -o "$UNZBM" "$REPO/kernel/deps/build/lzbitmap/unzbm.c" "$REPO/kernel/deps/build/lzbitmap/libzbitmap.c"
++fi
+ 
+ unzip -o -q "$IPSW" BuildManifest.plist -d "$OUT"
+ # NAME PATH, for the images and the device tree of the IPSW's first build identity
+@@ -48,7 +57,7 @@ manifest = plistlib.load(open(sys.argv[1], 'rb'))
+ identity = manifest['BuildIdentities'][0]['Manifest']
+ print('version', manifest['ProductVersion'], manifest['ProductBuildVersion'])
+ for key, name in (('OS', 'rootfs'), ('Cryptex1,SystemOS', 'cryptex/os'), ('Cryptex1,AppOS', 'cryptex/app'),
+-                  ('DeviceTree', 'devicetree')):
++                  ('Ap,ExclaveOS', 'exclave'), ('DeviceTree', 'devicetree')):
+     if key in identity:
+         print(name, identity[key]['Info']['Path'])
+ PY
+@@ -147,7 +156,7 @@ unpack() { # unpack NAME PATH-IN-IPSW
+ 
+ while read -r name path; do
+ 	case "$name" in
+-	rootfs | cryptex/os | cryptex/app) unpack "$name" "$path" ;;
++	rootfs | cryptex/os | cryptex/app | exclave) unpack "$name" "$path" ;;
+ 	devicetree)
+ 		unzip -o -q -j "$IPSW" "$path" -d "$WORK"
+ 		ipsw img4 im4p extract "$WORK/$(basename "$path")" -o "$OUT/DeviceTree.bin" > /dev/null 2>&1
+diff --git a/darwin/userland/env.sh b/darwin/userland/env.sh
+index cb2adf98..b2271abc 100644
+--- a/darwin/userland/env.sh
++++ b/darwin/userland/env.sh
+@@ -8,21 +8,27 @@
+ #           only device package here with a uefi { } node; none: an image without a phone's firmware
+ #   LDID    ldid (procursus' or theos'), for the signatures of what we build
+ #   DARWIN_SDK, DARWIN_LD  the iPhoneOS 16.5 SDK and ld64, when they are not theos' (sdks/, toolchain/)
++#   HAKIOS_PREBUILT  a directory with what is compiled here otherwise, for a computer without the cross compiler, the
++#           SDK and cc: obj/ (as inj26.sh and root26-darwin.sh leave $OBJ), pacstrip, unzbm (darwin/tools/unpack.sh),
++#           and var-apfs.tmpl, the empty data volume (tools/apfs/mkvarapfs.py), when there is one. OBJ is its obj/
+ #
+ # and they get US, the user-space sources of the first generation that iOS 26/27 still uses
+ # (userland/userland: init, the injected libraries, mkjobs.py), and the cross compiler, xnu-clang, from
+ # the kernel's build (kernel/env.sh: the kernel is built first).
+ IOS_REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
+-# shellcheck source=../../kernel/env.sh
+-source "$IOS_REPO/kernel/env.sh"
+-[ -x "$XNUDEPS/host/bin/xnu-clang" ] || { echo "the cross compiler is made by kernel/build.sh: build the kernel first" >&2; exit 1; }
++HAKIOS_PREBUILT=${HAKIOS_PREBUILT:-}
++if [ -z "$HAKIOS_PREBUILT" ]; then
++	# shellcheck source=../../kernel/env.sh
++	source "$IOS_REPO/kernel/env.sh"
++	[ -x "$XNUDEPS/host/bin/xnu-clang" ] || { echo "the cross compiler is made by kernel/build.sh: build the kernel first" >&2; exit 1; }
++fi
+ US=$IOS_REPO/userland/userland
+ # the image's configuration: build.config.darwin27 at the repository's top (with build.config.common), or the file
+ # there that DARWIN_BUILD_CONFIG names; what the environment sets already is kept
+ HAKIOS=${HAKIOS:-$IOS_REPO}
+ # shellcheck source=../../build.config.darwin27
+ source "$IOS_REPO/${DARWIN_BUILD_CONFIG:-build.config.darwin27}"
+-OBJ=${OBJ:-$IOS/obj}
++OBJ=${OBJ:-${HAKIOS_PREBUILT:-$IOS}/obj}
+ LDID=${LDID:-$(command -v ldid || echo "$THEOS/toolchain/linux/iphone/bin/ldid")}
+ if [ -z "${BOARD+set}" ]; then
+ 	BOARD=$(cd "$IOS_REPO" && python3 -c '
+@@ -42,7 +48,10 @@ SDK=${DARWIN_SDK:-$THEOS/sdks/iPhoneOS16.5.sdk}   # (DARWIN_SDK: another place o
+ # (pac_strip below), as Documentation/darwin26-boot.md found to load (there is no PAC to take out of arm64 code)
+ DARWIN_LD=${DARWIN_LD:-$THEOS/toolchain/linux/iphone/bin/ld}
+ # shellcheck disable=SC2034  # for the scripts that source this file
+-if [ -x "$DARWIN_LD" ]; then
++if [ -n "$HAKIOS_PREBUILT" ]; then
++	DYN=false      # nothing is built
++	DARWIN_LLD=0
++elif [ -x "$DARWIN_LD" ]; then
+ 	DYN="xnu-clang -arch arm64e -isysroot $SDK -O1 -mios-version-min=16.0 --ld-path=$DARWIN_LD"
+ 	DARWIN_LLD=0
+ else
+@@ -53,8 +62,10 @@ else
+ fi
+ export IOS OBJ BOARD LDID US SDK
+ # pacstrip (arch/arm64/tools/pacstrip.c): made here when it is missing or older than its source
+-PACSTRIP=$IOS_REPO/arch/arm64/tools/pacstrip
+-if [ ! -x "$PACSTRIP" ] || [ "$IOS_REPO/arch/arm64/tools/pacstrip.c" -nt "$PACSTRIP" ]; then
++PACSTRIP=${HAKIOS_PREBUILT:-$IOS_REPO/arch/arm64/tools}/pacstrip
++if [ -n "$HAKIOS_PREBUILT" ]; then
++	[ -x "$PACSTRIP" ] || { echo "no pacstrip in $HAKIOS_PREBUILT" >&2; exit 1; }
++elif [ ! -x "$PACSTRIP" ] || [ "$IOS_REPO/arch/arm64/tools/pacstrip.c" -nt "$PACSTRIP" ]; then
+ 	PACSTRIP_CFLAGS=()
+ 	PACSTRIP_LDFLAGS=()
+ 	if [ "$(uname -s)" = Darwin ]; then
+diff --git a/darwin/userland/root26-darwin.sh b/darwin/userland/root26-darwin.sh
+index 3505d311..ba81017f 100644
+--- a/darwin/userland/root26-darwin.sh
++++ b/darwin/userland/root26-darwin.sh
+@@ -40,6 +40,7 @@ JOBS=${JOBS-"
+ [ -s "$IOS/var.skel" ] || { echo "root26-darwin.sh: no $IOS/var.skel: darwin/tools/unpack.sh makes it" >&2; exit 1; }
+ 
+ # --- our programs ------------------------------------------------------------------------------------
++if [ -z "$HAKIOS_PREBUILT" ]; then	# (env.sh; to the end of this part, which is not indented for it)
+ # process 1 and the job runner (init), and the system image's /sbin/launchd (stage0, which mounts this
+ # image on /hakios and starts init): static, without libc or dyld (libmini)
+ CC="xnu-clang -arch arm64 -Os -static -nostdlib -ffreestanding -fno-stack-protector -fno-builtin -Wall -Wextra"
+@@ -95,6 +96,8 @@ $DYN -fobjc-arc -framework Foundation -o "$OBJ/oslog" "$RN/userland/oslog/oslog.
+ pac_strip "$OBJ/oslog"
+ "$LDID" -S"$RN/userland/oslog/oslog.entitlements" "$OBJ/oslog"
+ 
++fi
++
+ # --- the tree ----------------------------------------------------------------------------------------
+ rm -rf "$T"
+ mkdir -p "$T/sbin" "$T/bin" "$T/etc" "$T/lib" "$T/share" "$T/LaunchDaemons"
+@@ -190,7 +193,9 @@ if [ -z "${VAR_BLOCKS:-}" ] && [ -f "$board_dts" ]; then
+ 	[ -n "$first" ] && [ -n "$last" ] && VAR_BLOCKS=$((last - first + 1 - 3145728))
+ fi
+ VAR_BLOCKS=${VAR_BLOCKS:-2097147}
+-if [ -x "$MKAPFS" ]; then
++if [ -f "$HAKIOS_PREBUILT/var-apfs.tmpl" ]; then
++	cp "$HAKIOS_PREBUILT/var-apfs.tmpl" "$T/etc/var-apfs.tmpl"
++elif [ -x "$MKAPFS" ]; then
+ 	python3 "$IOS_REPO/tools/apfs/mkvarapfs.py" "$T/etc/var-apfs.tmpl" "$VAR_BLOCKS" "$MKAPFS"
+ else
+ 	echo "root26-darwin.sh: no mkapfs ($MKAPFS): no empty data volume in the image (var_apfs=1 keeps the memory filesystem)" >&2

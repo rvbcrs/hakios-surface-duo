@@ -1,0 +1,156 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: rvbcrs <11782065+rvbcrs@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 09:39:52 +0100
+Subject: [PATCH] Splash: a mark that stands alone, where the system draws the
+ same one
+
+A Mark.h with MARK_PIXELS, MARK_LEFT and MARK_TOP has a mark of a fixed size in a fixed place of the panel, without the word
+and without the line that fills: the system that starts after it shows the same mark there, and nothing on the screen
+changes. The line still comes, red, where OpenDuet stops. tools/openduet.py of iOSDUO makes such a Mark.h on the host; the
+one in this tree stays the kit's own mark.
+---
+ boot/opencore/Platform/OpenDuet/Splash.h | 73 ++++++++++++++++++++----
+ 1 file changed, 62 insertions(+), 11 deletions(-)
+
+diff --git a/boot/opencore/Platform/OpenDuet/Splash.h b/boot/opencore/Platform/OpenDuet/Splash.h
+index ea3aebc..8e836f9 100644
+--- a/boot/opencore/Platform/OpenDuet/Splash.h
++++ b/boot/opencore/Platform/OpenDuet/Splash.h
+@@ -101,7 +101,7 @@ static uint32_t splash_scale(uint32_t width, uint32_t cells)
+ }
+ 
+ /* how high a word WIDTH pixels wide is */
+-static uint32_t splash_word_height(uint32_t width)
++static inline uint32_t splash_word_height(uint32_t width)
+ {
+ 	return (uint32_t)(((uint64_t)splash_scale(width, BANNER_WIDTH) * (BANNER_HEIGHT - 2 * BANNER_EDGE)) >> 16);
+ }
+@@ -112,7 +112,7 @@ static inline uint32_t splash_kind_height(uint32_t width)
+ }
+ 
+ /* the word, WIDTH pixels wide, its first letter's edge at X0, its top at Y0; and what it is */
+-static void splash_word(const struct splash *s, uint32_t x0, uint32_t y0, uint32_t width)
++static inline void splash_word(const struct splash *s, uint32_t x0, uint32_t y0, uint32_t width)
+ {
+ 	uint32_t scale = splash_scale(width, BANNER_WIDTH);
+ 	int64_t edge = (BANNER_EDGE * (int64_t)scale) >> 8;
+@@ -142,37 +142,76 @@ static inline void splash_one_panel(struct splash *s)
+ 	}
+ }
+ 
+-/* The mark and the word under it: where they begin and end, and drawn (once: see splash_field) */
++/* The mark and the word under it: where they begin and end, and drawn (once: see splash_field). A Mark.h with MARK_PIXELS
++ * has a mark that stands alone, without the word and the line that fills: so many pixels wide, its corner at MARK_LEFT,
++ * MARK_TOP of the panel, where the system draws the same one, in plain white, after it. */
++#ifdef MARK_PIXELS
++#define SPLASH_MARK     0xffffff
++#else
++#define SPLASH_MARK     SPLASH_WHITE
++#endif
++
+ static inline uint32_t splash_mark_width(const struct splash *s)
+ {
++#ifdef MARK_PIXELS
++	(void)s;
++	return MARK_PIXELS;
++#else
+ 	return splash_short(s) * 3 / 14;
++#endif
++}
++
++static inline uint32_t splash_mark_left(const struct splash *s)
++{
++#ifdef MARK_PIXELS
++	(void)s;
++	return MARK_LEFT;
++#else
++	return (s->width - splash_mark_width(s)) / 2;
++#endif
+ }
+ 
+ static inline uint32_t splash_mark_top(const struct splash *s)
+ {
++#ifdef MARK_PIXELS
++	(void)s;
++	return MARK_TOP;
++#else
+ 	return s->height * 2 / 7;
++#endif
+ }
+ 
+-static inline uint32_t splash_logo_word_top(const struct splash *s)
++static inline uint32_t splash_mark_height(const struct splash *s)
+ {
+-	uint32_t high = (uint32_t)(((uint64_t)splash_scale(splash_mark_width(s), MARK_WIDTH) * (MARK_HEIGHT - 2 * BANNER_EDGE)) >> 16);
++	return (uint32_t)(((uint64_t)splash_scale(splash_mark_width(s), MARK_WIDTH) * (MARK_HEIGHT - 2 * BANNER_EDGE)) >> 16);
++}
+ 
+-	return splash_mark_top(s) + high + splash_short(s) / 12;
++static inline uint32_t splash_logo_word_top(const struct splash *s)
++{
++	return splash_mark_top(s) + splash_mark_height(s) + splash_short(s) / 12;
+ }
+ 
+ static inline uint32_t splash_logo_bottom(const struct splash *s)
+ {
++#ifdef MARK_PIXELS
++	return splash_mark_top(s) + splash_mark_height(s);
++#else
+ 	return splash_logo_word_top(s) + splash_word_height(splash_short(s) / 2);
++#endif
+ }
+ 
+ static inline void splash_logo(const struct splash *s)
+ {
+-	uint32_t wide = splash_mark_width(s), word = splash_short(s) / 2, scale = splash_scale(wide, MARK_WIDTH);
++	uint32_t scale = splash_scale(splash_mark_width(s), MARK_WIDTH);
+ 	int64_t edge = (BANNER_EDGE * (int64_t)scale) >> 8;
+ 
+-	splash_field(s, mark, MARK_WIDTH, MARK_HEIGHT, BANNER_STEP, (int64_t)((s->width - wide) / 2) * 256 - edge,
+-	    (int64_t)splash_mark_top(s) * 256 - edge, scale, SPLASH_WHITE);
++	splash_field(s, mark, MARK_WIDTH, MARK_HEIGHT, BANNER_STEP, (int64_t)splash_mark_left(s) * 256 - edge,
++	    (int64_t)splash_mark_top(s) * 256 - edge, scale, SPLASH_MARK);
++#ifndef MARK_PIXELS
++	uint32_t word = splash_short(s) / 2;
++
+ 	splash_word(s, (s->width - word) / 2, splash_logo_word_top(s), word);
++#endif
+ }
+ 
+ /* a letter SIZE pixels an em, its capital's top at Y0, the pen at X (24.8); where the pen goes then */
+@@ -214,6 +253,11 @@ static inline void splash_line(const struct splash *s, uint32_t part, uint32_t w
+ 	uint32_t wide = splash_short(s) * 3 / 10, high = splash_line_height(s), x0 = (s->width - wide) / 2, y0 = splash_line_top(s);
+ 	int64_t r = (int64_t)high * 4;                          /* (eighths of a pixel) */
+ 
++#ifdef MARK_PIXELS
++	if (rgb != SPLASH_FAULT) {
++		return;
++	}
++#endif
+ 	for (uint32_t y = 0; y < high; y++) {
+ 		volatile uint32_t *line = (volatile uint32_t *)(uintptr_t)(s->base + (uint64_t)(y0 + y) * s->stride * 4);
+ 		for (uint32_t x = 0; x < wide; x++) {
+@@ -232,14 +276,21 @@ static inline void splash_line(const struct splash *s, uint32_t part, uint32_t w
+ 	}
+ }
+ 
+-/* whether the logo stands there already, drawn by what started this (its line, dark, is under it): then nothing is wiped,
+- * which with the MMU off is slow enough to be seen, and the picture stays as it is */
++/* whether the logo stands there already, drawn by what started this (its line, dark, is under it; a mark that stands alone
++ * is lit in its middle): then nothing is wiped, which with the MMU off is slow enough to be seen, and the picture stays */
+ static inline int splash_there(const struct splash *s)
+ {
++#ifdef MARK_PIXELS
++	const volatile uint32_t *middle = (const volatile uint32_t *)(uintptr_t)(s->base +
++	    (uint64_t)(splash_mark_top(s) + splash_mark_height(s) / 2) * s->stride * 4);
++
++	return middle[splash_mark_left(s) + splash_mark_width(s) / 2] == (SPLASH_OPAQUE | SPLASH_MARK);
++#else
+ 	const volatile uint32_t *line = (const volatile uint32_t *)(uintptr_t)(s->base +
+ 	    (uint64_t)(splash_line_top(s) + splash_line_height(s) / 2) * s->stride * 4);
+ 
+ 	return line[s->width / 2] == (SPLASH_OPAQUE | SPLASH_TRACK);
++#endif
+ }
+ 
+ /* the line taken away */

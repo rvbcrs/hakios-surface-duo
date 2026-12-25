@@ -1,0 +1,211 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: rvbcrs <11782065+rvbcrs@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 11:31:06 +0100
+Subject: [PATCH 48/48] inject: Auto-Lock, the display goes off after the time
+ set
+
+The idle timer's timeouts were a day longer and SBAutoLockTime said never. With both gone the timer still never ran
+out: no CommCenter runs here, SpringBoard takes that for one that died a second ago, connects again every second, and
+sets the idle timer back each time (TelephonyManager:UpdateSB). The first round is let through, the others are not.
+
+The lock screen's timer began under the boot logo. What runs out there is not passed on, and the timer begins again
+as the logo goes.
+
+Seen on a Surface Duo with the iPhone Duo's iOS 27.2 (24B91020): off after the 30 s set, lit by the side button, and
+off once more after unlocking.
+---
+ Documentation/darwin26-boot.md                |  4 +-
+ components/brightness/inject_backlight.c      | 42 ++++++++++---------
+ darwin/README.md                              |  2 +-
+ userland/userland/src/inject_sb.c             | 34 ++++++++++++++-
+ .../Preferences/com.apple.springboard.plist   |  2 -
+ 5 files changed, 57 insertions(+), 27 deletions(-)
+
+diff --git a/Documentation/darwin26-boot.md b/Documentation/darwin26-boot.md
+index 60927e43..3f642139 100644
+--- a/Documentation/darwin26-boot.md
++++ b/Documentation/darwin26-boot.md
+@@ -158,8 +158,8 @@ What stood between Darwin 27 and its home screen, in order:
+ 6. **linkd** needs `AppIntentSchemas.sqlite` (4.6 MB, over 16.5's size rule): mkimage26 KEPT_FILES.
+ 7. **The backlight** (libhakios-backlight, in SpringBoard). BacklightServices waits for the display driver
+    to confirm a display mode change and aborts SpringBoard after a watchdog; the library confirms it after
+-   the ramp. The idle timer's timeouts are a day longer: the lock screen used to go dark seconds after the
+-   interface first came up.
++   the ramp. It also keeps SpringBoard from taking the CommCenter that does not run here for one that died a second
++   ago, every second: each time it set the idle timer back, and Auto-Lock never came.
+ 8. **The wallpaper** (libhakios-poster, in PosterBoard). The first poster of a new device is Mercury,
+    drawn with Metal (black) on all but two product types; during the initial setup the library makes it
+    the WallpaperKit collections poster with the default wallpaper (Stripe), as on those two.
+diff --git a/components/brightness/inject_backlight.c b/components/brightness/inject_backlight.c
+index 691645df..7e10c6a6 100644
+--- a/components/brightness/inject_backlight.c
++++ b/components/brightness/inject_backlight.c
+@@ -15,11 +15,12 @@
+  * the mode Darwin hears completed last is the one it asked for last (a short "on" after a long "off"
+  * would otherwise be completed first, and the stale "off" after it).
+  *
+- * With display modes that complete, SpringBoard's idle timer does what it does on a phone: the lock
+- * screen dims and goes dark some ten seconds after the last touch. On this phone that came seconds after
+- * the first frame (the user interface takes minutes to come up), and the panel cannot really dim. Every
+- * timeout of -[SBBacklightIdleTimer _effectiveTimeoutForBaseTimeout:] (dim, sleep) is a day longer:
+- * the screen stays lit until the side button turns it off.
++ * With display modes that complete, SpringBoard's idle timer does what it does on a phone: the display
++ * goes dark after the time set in Settings (Auto-Lock), and the lock screen's sooner. No CommCenter runs here
++ * (userland/mkjobs.py), and SpringBoard takes that for a telephony daemon that has just died: a second later
++ * -[SBTelephonyManager _handleTelephonyDaemonRestart] connects again, fails again, and so on for good. Each round
++ * updates SpringBoard, which sets the idle timer back to zero (reason "TelephonyManager:UpdateSB"), so that it
++ * never ran out (iPhone19,4, 24B91020). The first round is let through, the others are not.
+  *
+  * The panel follows the display mode as well, through the kernel's backlight (hw.backlight.power,
+  * Documentation/backlight.md): a mode named Off makes the panel dark when its ramp is over, one with Dim in
+@@ -48,14 +49,14 @@
+ typedef void (*transition_fn)(id, SEL, long long, double, id);
+ typedef void (*complete_fn)(id, SEL, long long, id);
+ 
+-typedef double (*timeout_fn)(id, SEL, double);
++typedef void (*restarted_fn)(id, SEL);
+ 
+ typedef CFStringRef (*mode_name_fn)(long long);
+ 
+ static transition_fn original_transition;
++static restarted_fn original_restarted;
+ static mode_name_fn mode_name;
+ static bool trace;
+-static timeout_fn original_timeout;
+ static SEL complete_sel;
+ 
+ static void
+@@ -254,29 +255,30 @@ mode_name_init(void)
+ 	}
+ }
+ 
+-static double
+-timeout(id self, SEL selector, double base)
++static void
++telephony_restarted(id self, SEL selector)
+ {
+-	double t = original_timeout(self, selector, base);
++	static bool once;       /* on the main thread only */
+ 
+-	return t > 0 ? t + 24 * 60 * 60 : t;
++	if (!once) {
++		once = true;
++		original_restarted(self, selector);
++	}
+ }
+ 
+ static void
+ idle_timer_init(void)
+ {
+-	Class timer = objc_getClass("SBBacklightIdleTimer");
+-	Method m = timer ? class_getInstanceMethod(timer, sel_registerName("_effectiveTimeoutForBaseTimeout:")) : NULL;
+-	char types[32] = "?", line[160];
++	Class manager = objc_getClass("SBTelephonyManager");
++	Method m = manager ? class_getInstanceMethod(manager, sel_registerName("_handleTelephonyDaemonRestart")) : NULL;
++	char types[32] = "?";
+ 
+-	if (m == NULL || !types_of(m, types, sizeof(types)) || strcmp(types, "d@:d") != 0) {
+-		snprintf(line, sizeof(line), "hakios: SpringBoard: no -[SBBacklightIdleTimer _effectiveTimeoutForBaseTimeout:] (%s); idle timer left alone\n", types);
+-		say(line);
++	if (m == NULL || !types_of(m, types, sizeof(types)) || strcmp(types, "v@:") != 0) {
++		say("hakios: SpringBoard: no -[SBTelephonyManager _handleTelephonyDaemonRestart]; idle timer left alone\n");
+ 		return;
+ 	}
+-	original_timeout = (timeout_fn)method_getImplementation(m);     /* (kept before ours can be called) */
+-	method_setImplementation(m, (IMP)timeout);
+-	say("hakios: SpringBoard: the idle timer dims and sleeps a day later\n");
++	original_restarted = (restarted_fn)method_setImplementation(m, (IMP)telephony_restarted);
++	say("hakios: SpringBoard: a telephony daemon that is not there sets the idle timer back once, not every second\n");
+ }
+ 
+ __attribute__((constructor)) static void
+diff --git a/darwin/README.md b/darwin/README.md
+index 8782b251..a94430d4 100644
+--- a/darwin/README.md
++++ b/darwin/README.md
+@@ -29,7 +29,7 @@ It defaults to `ios27/` beside the repository. The images and the launchd jobs a
+ | File | What it is | Inserted into / used by | Needs |
+ | --- | --- | --- | --- |
+ | `env.sh` | What the scripts share: `IOS`, `OBJ`, `BOARD`, `LDID`, the user-space sources of the first generation (`userland/userland`), the cross compiler, `pacstrip` (built when missing). | Every script below | The kernel built. |
+-| `inject_backlight.c` | `libhakios-backlight.dylib`: tells SpringBoard that a display-mode change is complete (no display driver does), makes the idle timer's timeouts a day longer, and has the panel follow the mode through `hw.backlight.power`. | SpringBoard | Built by `inj26.sh`. |
++| `inject_backlight.c` | `libhakios-backlight.dylib`: tells SpringBoard that a display-mode change is complete (no display driver does), keeps a CommCenter that does not run from setting the idle timer back every second, and has the panel follow the mode through `hw.backlight.power`. | SpringBoard | Built by `inj26.sh`. |
+ | `inject_brightness.c` | `libhakios-brightness.dylib`: the brightness slider and the Auto-Brightness switch, to the kernel's `hw.backlight.level` and `hw.backlight.auto`. | SpringBoard, backboardd, Preferences | Built by `inj26.sh`. Does nothing where the kernel has no backlight (`backlight=0`). |
+ | `inject_capture.c` | `libhakios-capture.dylib`: the flashlight's server (`FigFlashlightLocal`) given a device and stream of ours whose torch level goes to the kernel's `/dev/hakios-torch`; the capture stack's device vendor made with the first generation's capture device (`camera_device.c`, `camera_isp.c`, with the iPhone 11's stream formats: `HAKIOS_IOS27`), whose frames come from `/dev/hakios-camera`; and what the capture graph asks of an iPhone's ISP refused or passed by. | cameracaptured | Built by `inj26.sh`. `torch=3` for the flashlight; `cam=5`, `metal_procs=cameracaptured` and `camera-*.tab`/`.isp` in `firmware/BOARD/fw/` for the camera. |
+ | `inject_poster.c` | `libhakios-poster.dylib`: the first wallpaper of a new device becomes the collections poster with the default wallpaper, which is drawn without Metal. | PosterBoard | Built by `inj26.sh`. The default wallpaper is the one `mkimage26.py` sets. |
+diff --git a/userland/userland/src/inject_sb.c b/userland/userland/src/inject_sb.c
+index c0ddc15f..ab379c2f 100644
+--- a/userland/userland/src/inject_sb.c
++++ b/userland/userland/src/inject_sb.c
+@@ -2370,11 +2370,34 @@ inner_poster_turns(void)
+  * content (-[PBUIPosterViewController _isSceneContentReady]), and after BOOT_LOGO_LOOKS looks in any case. SpringBoard's
+  * own -[SBWallpaperControllerCoordinator _notifyWhenWallpaperReadyToTransferWithTimeout:completion:] is no use for it: it
+  * asks whether the wallpaper may go to another display, and says yes at once, seconds before there is a picture.
++ *
++ * Auto-Lock counts from there. SpringBoard starts its idle timer with the lock screen, 6 s long, under the logo: with a
++ * passcode set the lock screen was to be seen for 3 s (physical, 24.12). What runs out before the logo has gone is not
++ * passed on, and the timer begins again as it goes.
+  */
+ #define BOOT_LOGO_LOOK_EVERY (50 * NSEC_PER_MSEC)
+ #define BOOT_LOGO_LOOKS 300                              /* 15 s */
+ 
+ static void (*original_boot_logo_dismiss)(id self, SEL selector, id animation);
++static void (*original_idle_timeout)(id self, SEL selector, id timer, id timeout);
++static bool boot_logo_gone;                              /* on the main thread only */
++
++static void
++idle_timeout(id self, SEL selector, id timer, id timeout)
++{
++	if (boot_logo_gone) {
++		original_idle_timeout(self, selector, timer, timeout);
++	}
++}
++
++static void
++idle_timer_begins(void)
++{
++	id at = ((id (*)(Class, SEL))objc_msgSend)(objc_getClass("UIApplication"), sel_registerName("sharedApplication"));
++
++	at = ((id (*)(id, SEL))objc_msgSend)(at, sel_registerName("idleTimerGlobalCoordinator"));
++	((void (*)(id, SEL, CFStringRef))objc_msgSend)(at, sel_registerName("resetIdleTimerForReason:"), CFSTR("HakiOS:BootLogoGone"));
++}
+ 
+ /* PaperBoardUI's controller of the wallpaper on the active display; NULL where there is none (yet) */
+ static id
+@@ -2416,6 +2439,10 @@ boot_logo_look(id dismiss_action, SEL selector, id animation, unsigned looks)
+ 	say("hakios: the boot logo goes, %u looks at the wallpaper after SpringBoard asked: it %s\n", looks,
+ 	    ready ? "has its content" : poster != NULL ? "still has no content" : "is not there");
+ 	original_boot_logo_dismiss(dismiss_action, selector, animation);
++	boot_logo_gone = true;
++	if (original_idle_timeout != NULL) {
++		idle_timer_begins();
++	}
+ 	if (animation != NULL) {
+ 		CFRelease(animation);
+ 	}
+@@ -2539,8 +2566,11 @@ hakios_springboard_init(void)
+ 			inner_poster_turns();
+ 		}
+ 	}
+-	replace_method("BKSDisplayInterstitialRenderOverlayDismissAction", "dismissWithAnimation:",
+-	    0x189fbfe10UL /* BackBoardServices 24B91020 */, (IMP)boot_logo_dismiss, (IMP *)&original_boot_logo_dismiss);
++	if (replace_method("BKSDisplayInterstitialRenderOverlayDismissAction", "dismissWithAnimation:",
++	    0x189fbfe10UL /* BackBoardServices 24B91020 */, (IMP)boot_logo_dismiss, (IMP *)&original_boot_logo_dismiss)) {
++		replace_method("SBBacklightIdleTimer", "idleTimer:attentionLostTimeoutDidExpire:", 0x225522064UL /* 24B91020 */,
++		    (IMP)idle_timeout, (IMP *)&original_idle_timeout);
++	}
+ 	/*
+ 	 * Battery hooks on UIDevice: these are the methods every app and SpringBoard itself calls, so
+ 	 * hooking them here in the SpringBoard process covers both the status bar and any app that
+diff --git a/userland/userland/var/mobile/Library/Preferences/com.apple.springboard.plist b/userland/userland/var/mobile/Library/Preferences/com.apple.springboard.plist
+index 22573ef1..38a6a096 100644
+--- a/userland/userland/var/mobile/Library/Preferences/com.apple.springboard.plist
++++ b/userland/userland/var/mobile/Library/Preferences/com.apple.springboard.plist
+@@ -6,8 +6,6 @@
+ 	<true/>
+ 	<key>FBLaunchWatchdogScale</key>
+ 	<real>20</real>
+-	<key>SBAutoLockTime</key>
+-	<integer>-1</integer>
+ 	<key>SBShowBatteryPercentage</key>
+ 	<true/>
+ </dict>

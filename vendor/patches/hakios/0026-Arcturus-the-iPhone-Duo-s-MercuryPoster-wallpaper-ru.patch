@@ -1,0 +1,202 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: rvbcrs <11782065+rvbcrs@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 15:58:38 +0100
+Subject: [PATCH 26/48] Arcturus: the iPhone Duo's MercuryPoster wallpaper runs
+
+MercuryPosterExtension ended at its start (signal 5, swift_unexpectedError
+in V68+PipelineLibrary.swift): its pipeline V68::vert + V68::Sky::frag was
+refused, "interface: an externally initialized variable that is not a
+function constant". The sky shader binds d8Texture, l8Texture and
+colorRampLutTexture at program scope, in !air.global_bindings. air_to_nir
+now gives such a global the resource at its air.location_index and treats
+the load of its handle as the binding, as upstream's components/metal
+(1b1d2056) does; a computed index into an array of bound handles is still
+refused.
+
+Its sky and dunes (ASTC 6x6) are copied from its loader's textures into
+its own; the 2D engine has no format for a block-compressed texture and
+refused them, and the command buffers ended in error. ArcturusEngineCA
+copies such blocks with the processor when the copy is encoded. PVRTC is
+left to the 2D engine's refusal.
+
+The backlight hook named CoreBrightness's modes with BLSBacklightDisplay-
+Mode's names: mode 3 is ActiveOn, not AlwaysOnLive. NSStringFromCBDisplay-
+Mode_bls is asked first.
+---
+ components/brightness/inject_backlight.c      |  6 ++
+ graphics/arcturus/runtime/ArcturusEngineCA.m  | 27 +++++++
+ .../arcturus/tools/mesa/air/air_private.h     |  1 +
+ graphics/arcturus/tools/mesa/air/air_to_nir.c | 71 ++++++++++++++++++-
+ 4 files changed, 104 insertions(+), 1 deletion(-)
+
+diff --git a/components/brightness/inject_backlight.c b/components/brightness/inject_backlight.c
+index 91581a8c..4b31b8cd 100644
+--- a/components/brightness/inject_backlight.c
++++ b/components/brightness/inject_backlight.c
+@@ -205,7 +205,13 @@ transition(id self, SEL selector, long long mode, double duration, id curve_chan
+ static void
+ mode_name_init(void)
+ {
++	/*
++	 * (the interface is asked in CoreBrightness's modes -- -[BLSHBacklightDisplayStateMachine
++	 * _lock_cbDisplayModeForBacklightDisplayMode:] -- whose names NSStringFromCBDisplayMode_bls has: 3 is ActiveOn there and
++	 * AlwaysOnLive in BLSBacklightDisplayMode's, which named it on 24B91020 until this came first)
++	 */
+ 	static const char *const names[] = {
++		"NSStringFromCBDisplayMode_bls",
+ 		"NSStringFromBLSBacklightDisplayMode", "NSStringFromBLSDisplayMode", "NSStringFromBLSHDisplayMode",
+ 		"BLSBacklightDisplayModeDescription",
+ 	};
+diff --git a/graphics/arcturus/runtime/ArcturusEngineCA.m b/graphics/arcturus/runtime/ArcturusEngineCA.m
+index e320092e..a320940b 100644
+--- a/graphics/arcturus/runtime/ArcturusEngineCA.m
++++ b/graphics/arcturus/runtime/ArcturusEngineCA.m
+@@ -9503,6 +9503,33 @@ hm_blit_texture(arcturus_engine_cb *cb, id object, const char *what)
+ 		arcturus_engine_cb_refuse(cb, why);
+ 		return;
+ 	}
++	/* A block-compressed format (BC 130-143, ETC2/EAC 170-183, ASTC 186-236) has no format in the 2D engine: its blocks
++	 * are copied by the processor when the copy is encoded, as a buffer-to-texture copy into one is (below). The iPhone
++	 * Duo's MercuryPoster gets its sky and dunes (ASTC 6x6) so, from its loader's textures into its own; while these were
++	 * refused its command buffers ended in error. PVRTC is left to the 2D engine's refusal: its texture holds the decoded
++	 * RGBA8. */
++	{
++		const unsigned format = arcturus_engine_texture_format(to);
++
++		if (format >= 130 && format <= 236 && (format < 160 || format > 167) && format == arcturus_engine_texture_format(from)) {
++			/* ponytail: rows of the source's level-0 pitch, one a pixel row: more than its rows of blocks need */
++			const uint64_t pitch = arcturus_engine_texture_bytes_per_row(from);
++			void *rows = malloc(pitch * sourceSize.height);
++
++			if (rows == NULL ||
++			    arcturus_engine_texture_read_level(from, (unsigned)sourceLevel, (unsigned)sourceOrigin.x, (unsigned)sourceOrigin.y,
++							       (unsigned)sourceSize.width, (unsigned)sourceSize.height, rows, pitch) != 0 ||
++			    arcturus_engine_texture_replace_level(to, (unsigned)destinationLevel, (unsigned)destinationOrigin.x,
++								  (unsigned)destinationOrigin.y, (unsigned)sourceSize.width,
++								  (unsigned)sourceSize.height, rows, pitch) != 0) {
++				hm_print("refused: a texture copy of %lux%lu in block format %u: %s\n", (unsigned long)sourceSize.width,
++					 (unsigned long)sourceSize.height, format, rows == NULL ? "no memory for its rows" : arcturus_engine_error());
++				arcturus_engine_cb_refuse(cb, "a texture copy of a block-compressed texture");
++			}
++			free(rows);
++			return;
++		}
++	}
+ 	if (arcturus_engine_cb_blit(cb, from, (unsigned)sourceLevel, (unsigned)sourceOrigin.x, (unsigned)sourceOrigin.y, (unsigned)sourceSize.width,
+ 				 (unsigned)sourceSize.height, to, (unsigned)destinationLevel, (unsigned)destinationOrigin.x,
+ 				 (unsigned)destinationOrigin.y, (unsigned)sourceSize.width, (unsigned)sourceSize.height, 0) != 0) {
+diff --git a/graphics/arcturus/tools/mesa/air/air_private.h b/graphics/arcturus/tools/mesa/air/air_private.h
+index eddfb757..a67c087e 100644
+--- a/graphics/arcturus/tools/mesa/air/air_private.h
++++ b/graphics/arcturus/tools/mesa/air/air_private.h
+@@ -234,6 +234,7 @@ struct air_ctx {
+       unsigned offset;      /* bytes, when has_offset */
+       bool has_offset;
+       bool skip;            /* llvm.* lists, and anything that failed */
++      bool is_image;        /* a texture bound at program scope that the shader writes */
+ 
+       /* A PROGRAM-SCOPE VARIABLE THAT IS A VALUE, not memory. Set by
+        * plan_global_folding for a scalar integer global that the module only
+diff --git a/graphics/arcturus/tools/mesa/air/air_to_nir.c b/graphics/arcturus/tools/mesa/air/air_to_nir.c
+index 0bcd053c..b18b1031 100644
+--- a/graphics/arcturus/tools/mesa/air/air_to_nir.c
++++ b/graphics/arcturus/tools/mesa/air/air_to_nir.c
+@@ -4923,6 +4923,29 @@ translate_instruction(struct air_ctx *c, const struct air_inst *in)
+          air_set(c, &in->base, res);
+          return true;
+       }
++      /* The handle of a texture or sampler bound at program scope, loaded from its global's
++       * first word (plan_globals): it is the binding itself; past it, the binding as far in
++       * as the byte offset says, eight bytes a handle (upstream's 1b1d2056). */
++      if (in->base.type->kind == AIR_TYPE_POINTER &&
++          (p->ptr.class == AIR_PTR_TEXTURE || p->ptr.class == AIR_PTR_SAMPLER)) {
++         struct air_ptr h = p->ptr;
++         h.offset = NULL;
++         h.pointee = in->base.type->elem;
++         if (p->ptr.offset) {
++            /* ponytail: a computed index into an array of bound handles is refused here;
++             * upstream carries it as air_ptr.index, port that when a module needs it */
++            if (!nir_src_is_const(nir_src_for_ssa(p->ptr.offset)))
++               return air_error(c, "instruction: a handle loaded from an array of handles "
++                                   "at an index the shader computes");
++            uint64_t off = nir_src_as_uint(nir_src_for_ssa(p->ptr.offset));
++            if (off % 8)
++               return air_error(c, "instruction: a handle loaded from byte %u of an array "
++                                   "of handles", (unsigned)off);
++            h.binding += (unsigned)(off / 8);
++         }
++         air_set(c, &in->base, air_val_ptr(c, h));
++         return true;
++      }
+       /* A load through a NULL pointer (a field of it: `null + 48`): the path it
+        * stands on is one the module keeps for a case the pipeline rules out --
+        * VFX's pbr_fragment reads a lighting resource through a struct pointer
+@@ -7537,6 +7560,25 @@ translate_body(struct air_ctx *c)
+ 
+ /* -- module-scope variables --------------------------------------------- */
+ 
++/* The node air.global_bindings gives a program-scope resource (Metal's `[[texture(n)]]` on a
++ * global): !{!"air.global_binding", ptr @g, !{i32 -1, !"air.texture", !"air.location_index",
++ * i32 n, ...}}. The last operand is the same kind of node an argument has. NULL: none. */
++static const struct air_md *
++global_binding_of(struct air_ctx *c, const struct air_global *g)
++{
++   const struct air_named_md *n = named_md(c->m, "air.global_bindings");
++   for (unsigned i = 0; i < (n ? n->num_ops : 0); i++) {
++      const struct air_md *node = n->ops[i];
++      if (!node || node->kind != AIR_MD_NODE || node->num_ops < 3)
++         continue;
++      if (!node->ops[1] || node->ops[1]->kind != AIR_MD_VALUE || node->ops[1]->value != &g->base)
++         continue;
++      const struct air_md *desc = node->ops[node->num_ops - 1];
++      return desc && desc->kind == AIR_MD_NODE ? desc : NULL;
++   }
++   return NULL;
++}
++
+ /* the index !air.function_constants gives this global, or -1 */
+ static int
+ function_constant_index(struct air_ctx *c, const struct air_global *g)
+@@ -7963,7 +8005,33 @@ plan_globals(struct air_ctx *c)
+          continue;
+       }
+ 
+-      if (g->externally_initialized) {
++      const struct air_md *gb;
++      if (g->externally_initialized && function_constant_index(c, g) < 0 &&
++          (gb = global_binding_of(c, g)) != NULL) {
++         /* A texture or sampler bound at program scope (the iPhone Duo's MercuryPoster:
++          * V68::Sky's d8Texture, l8Texture and colorRampLutTexture): a resource at its
++          * index, as an argument's would be, and the global holds its handle -- the load of
++          * the handle is the binding itself (see AIR_OP_LOAD). From upstream's
++          * components/metal (1b1d2056). */
++         uint64_t index = 0;
++         md_key_int(gb, "air.location_index", &index);
++         if (md_key(gb, "air.texture") >= 0) {
++            bool write = md_key(gb, "air.write") >= 0 || md_key(gb, "air.read_write") >= 0;
++            bool read = md_key(gb, "air.sample") >= 0 || md_key(gb, "air.read") >= 0;
++            add_resource(c, write ? AIR_RESOURCE_IMAGE : AIR_RESOURCE_TEXTURE, index, 0, read,
++                         write, ~0u, gb);
++            pl->class = AIR_PTR_TEXTURE;
++            pl->is_image = write;
++         } else if (md_key(gb, "air.sampler") >= 0) {
++            add_resource(c, AIR_RESOURCE_SAMPLER, index, 0, true, false, ~0u, gb);
++            pl->class = AIR_PTR_SAMPLER;
++         } else {
++            air_error(c, "interface: a global binding (%s) that is not a texture or a sampler",
++                      name);
++            return;
++         }
++         pl->binding = index;
++      } else if (g->externally_initialized) {
+          int idx = function_constant_index(c, g);
+          if (idx < 0) {
+             air_error(c, "interface: an externally initialized variable that is not a "
+@@ -8114,6 +8182,7 @@ materialise_globals(struct air_ctx *c)
+          .class = pl->class,
+          .binding = pl->binding,
+          .offset = pl->has_offset ? nir_imm_int(&c->b, pl->offset) : NULL,
++         .is_image = pl->is_image,
+       };
+       air_set(c, &g->base, air_val_ptr(c, p));
+    }

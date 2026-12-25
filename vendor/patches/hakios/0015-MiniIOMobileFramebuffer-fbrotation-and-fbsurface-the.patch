@@ -1,0 +1,157 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: rvbcrs <11782065+rvbcrs@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 07:10:38 +0100
+Subject: [PATCH 15/48] MiniIOMobileFramebuffer: fbrotation and fbsurface, the
+ iPhone Duo's inner display
+
+Boot-arg fbrotation sets /chosen's display-rotation, by which QuartzCore turns
+the picture. Boot-arg fbsurface makes /product/display0 as V68AP's display1:
+the surface type given, turned 270, its chrome and framebuffer identifiers,
+the scale from /chosen and a corner radius of 0. With all six properties
+MobileGestalt answers DisplayExtendedProperties, backboardd gives the scene
+its surface type, and SpringBoard (24B91020) lays out the iPhone Duo's home
+screen: surface type 2 turns it as an iPad's. On the Surface Duo's panels
+fbrotation=90 fbsurface=2 draws it upright.
+---
+ drivers/iokit/MiniIOMobileFramebuffer.cpp | 107 ++++++++++++++++++++++
+ 1 file changed, 107 insertions(+)
+
+diff --git a/drivers/iokit/MiniIOMobileFramebuffer.cpp b/drivers/iokit/MiniIOMobileFramebuffer.cpp
+index 0a760168..47048ec1 100644
+--- a/drivers/iokit/MiniIOMobileFramebuffer.cpp
++++ b/drivers/iokit/MiniIOMobileFramebuffer.cpp
+@@ -123,6 +123,16 @@ static TUNABLE(uint32_t, gFBHeight, "fbheight", kFBNotGiven);
+  */
+ #define kFBDefaultScale         3
+ static TUNABLE(uint32_t, gFBScale, "fbscale", 0);
++/*
++ * Boot-arg fbrotation=90 (or 180, 270): /chosen/display-rotation, the panel turned against the screen iOS lays out
++ * (see where it is set). 0, the default: as the loader's device tree says, 0.
++ */
++static TUNABLE(uint32_t, gFBRotation, "fbrotation", 0);
++/*
++ * Boot-arg fbsurface=N: the display is /product/display0 of surface type N (publishProductDisplay()). 0, the default:
++ * no such node, as before.
++ */
++static TUNABLE(uint32_t, gFBSurface, "fbsurface", 0);
+ /* Boot-arg fbtrace=N: log the first N calls of every selector (default 3). */
+ static TUNABLE(uint32_t, gFBTrace, "fbtrace", 3);
+ 
+@@ -949,6 +959,21 @@ IOMobileFramebuffer::start(IOService * provider)
+ 			}
+ 		}
+ 	}
++	if (gFBRotation != 0) {
++		/*
++		 * MobileGestalt's main-screen-orientation is /chosen/display-rotation (degrees), and Core Animation turns
++		 * the picture by it: the screen iOS lays out is the one reported (fWidth x fHeight) turned a quarter for 90
++		 * or 270, drawn back into it turned. The frames reaching this display are as ever, the panel's way up.
++		 */
++		uint32_t degrees = gFBRotation;
++		IORegistryEntry * chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane);
++
++		if (chosen != NULL) {
++			chosen->setProperty("display-rotation", &degrees, sizeof(degrees));
++			chosen->release();
++		}
++		printf("MiniIOMobileFramebuffer: /chosen/display-rotation %u (boot-arg fbrotation)\n", degrees);
++	}
+ 	fColumn = IONewZero(uint32_t, fPanelWidth);
+ 	fColumnWeight = IONewZero(uint16_t, fPanelWidth);
+ 	fDiff = gDiff != 0;
+@@ -3304,6 +3329,85 @@ publishDisplayNode(void)
+ 	armio->release();
+ }
+ 
++/*
++ * A phone with more than one screen describes each in /product/displayN (display-index, surface-type, display-scale,
++ * display-rotation, ...), and MobileGestalt answers per display from it: backboardd's display traits take their surface
++ * type from there (DeviceSurfaceType), and SpringBoard lays a screen out by it. The iPhone Duo's (V68AP) display0 is the
++ * cover screen, surface type 1, display1 the unfolded inner one, surface type 2, turned 270 degrees. The loader's device
++ * tree has no such node; with boot-arg fbsurface=N this display becomes /product/display0 of surface type N, with the
++ * scale /chosen has (fbscale=) and the inner screen's turn, 270: fbsurface=2 is the Surface Duo's two panels as the
++ * iPhone Duo's inner screen, the one SpringBoard turns its home screen on (-[SBHomeScreenController isRotationSupported]).
++ * SpringBoard takes the interface orientation from the device's and this turn (device portrait: landscape right, 4), and
++ * QuartzCore turns the picture by /chosen's (fbrotation=): on the Surface Duo's panels that is upright with fbrotation=90.
++ */
++static void
++publishProductDisplay(void)
++{
++	IORegistryEntry * product = IORegistryEntry::fromPath("/product", gIODTPlane);
++	IORegistryEntry * chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane);
++	IORegistryEntry * existing = IORegistryEntry::fromPath("/product/display0", gIODTPlane);
++	IORegistryEntry * node = NULL;
++	OSDictionary * props = OSDictionary::withCapacity(5);
++	uint32_t index = 0, surface = gFBSurface, scale = 0, rotation = 270;
++	OSData * data;
++
++	if (chosen != NULL) {
++		data = OSDynamicCast(OSData, chosen->getProperty("display-scale"));
++		if (data != NULL && data->getLength() == sizeof(scale)) {
++			scale = *(const uint32_t *) data->getBytesNoCopy();
++		}
++	}
++	if (product == NULL || existing != NULL || props == NULL) {
++		IOLog("MiniIOMobileFramebuffer: /product/display0 not made (%s)\n",
++		    product == NULL ? "no /product" : existing != NULL ? "there is one" : "no memory");
++		goto out;
++	}
++	node = OSTypeAlloc(IORegistryEntry);
++	{
++		const struct { const char * name; const uint32_t * value; } u32s[] = {
++			{ "display-index", &index }, { "surface-type", &surface }, { "display-scale", &scale },
++			{ "display-rotation", &rotation },
++		};
++		for (unsigned i = 0; i < sizeof(u32s) / sizeof(u32s[0]); i++) {
++			data = OSData::withBytes(u32s[i].value, sizeof(uint32_t));
++			props->setObject(u32s[i].name, data);
++			OSSafeReleaseNULL(data);
++		}
++	}
++	{
++		/*
++		 * MobileGestalt's DisplayExtendedProperties (libMobileGestalt 24B91020) gives no display at all when one of
++		 * these is missing: the iPhone Duo inner screen's (V68AP /product/display1) chrome and framebuffer names, and
++		 * the corner radius as four floats.
++		 * ponytail: radius 0 (square corners): the Surface Duo's own radius, in points, when a sheet or card shows it.
++		 */
++		static const uint32_t corners[4] = { 0, 0, 0, 0 };
++		static const char chrome[] = "com.apple.dt.devicekit.chrome.phone14";
++		static const char framebuffer[] = "BF0DC480-5EE2-4EC1-B02B-C75E94759832";
++		const struct { const char * name; const void * value; unsigned length; } more[] = {
++			{ "display-corner-radius", corners, sizeof(corners) }, { "chrome-identifier", chrome, sizeof(chrome) },
++			{ "framebuffer-identifier", framebuffer, sizeof(framebuffer) }, { "name", "display0", sizeof("display0") },
++		};
++		for (unsigned i = 0; i < sizeof(more) / sizeof(more[0]); i++) {
++			data = OSData::withBytes(more[i].value, more[i].length);
++			props->setObject(more[i].name, data);
++			OSSafeReleaseNULL(data);
++		}
++	}
++	if (node != NULL && node->init(props)) {
++		node->setName("display0");
++		node->attachToParent(product, gIODTPlane);
++		IOLog("MiniIOMobileFramebuffer: /product/display0: surface type %u, scale %u, turned %u (boot-arg fbsurface)\n",
++		    surface, scale, rotation);
++	}
++out:
++	OSSafeReleaseNULL(node);
++	OSSafeReleaseNULL(props);
++	OSSafeReleaseNULL(existing);
++	OSSafeReleaseNULL(chosen);
++	OSSafeReleaseNULL(product);
++}
++
+ /*
+  * The graphics accelerator. There is none, but CoreAnimation waits half a minute for a
+  * service of this class to appear before it looks for a GPU at all (once per process). An
+@@ -3521,6 +3625,9 @@ MiniIOMobileFramebufferStart(IOService * provider)
+ 	}
+ 	if (fb->start(provider)) {
+ 		publishDisplayNode();
++		if (gFBSurface != 0) {
++			publishProductDisplay();
++		}
+ 		publishAccelerator(provider);
+ 	} else {
+ 		fb->detach(provider);

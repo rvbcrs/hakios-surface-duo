@@ -1,0 +1,283 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: rvbcrs <11782065+rvbcrs@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 23:38:24 +0100
+Subject: [PATCH 30/48] mpss, loc: the modem's GNSS receiver without a network
+ (modem_gnss=1)
+
+With modem_step=10 and modem_keep=1 the QMI LOC service is opened without
+step 11, which registers with a network. DMS says the Surface Duo's modem
+is in mode 5 there; it is put in low power, a phone's airplane mode.
+
+Darwin 27.2's gpsd for the iPhone Duo loads libindus.dylib where the
+iPhone 11's loads libolaf.dylib: both get our device. locationd's three
+GNSS patches have 24B91020's addresses as well.
+
+An XTRA part may be refused by an indication that does not name the part
+(this modem does so for xtra3Mgrbeji.bin at part 9). The kernel waited for
+one that did, and xtra_fetch's next file was turned away as busy. Every
+refusal is now counted, and the log names the request that was refused.
+
+On the phone: the engine is on, time, rough position and xtra3grcej.bin (49
+parts) are taken, 14 to 20 satellites are searched for. None was heard yet,
+and there has been no position.
+---
+ components/location/gnss_device.cpp         |  9 ++--
+ components/location/inject_locationd_gnss.c |  9 ++++
+ darwin/userland/xtra_fetch.m                |  5 +-
+ drivers/board/loc.c                         |  8 ++-
+ drivers/board/mpss.c                        | 56 ++++++++++++++++++---
+ include/board/loc.h                         |  5 +-
+ workbench/loc_xtra_test.c                   |  5 ++
+ 7 files changed, 78 insertions(+), 19 deletions(-)
+
+diff --git a/components/location/gnss_device.cpp b/components/location/gnss_device.cpp
+index 9b583a37..9ade8239 100644
+--- a/components/location/gnss_device.cpp
++++ b/components/location/gnss_device.cpp
+@@ -716,16 +716,17 @@ bool hk_pcie_create(void *transport, void *, void *, void *)
+ bool hk_pcie_no(void *, void *, void *, void *) { return false; }
+ 
+ /*
+- * The library gpsd opens is its platform's, /usr/lib/libolaf.dylib, unless the preference
++ * The library gpsd opens is its platform's -- /usr/lib/libolaf.dylib on the iPhone 11, /usr/lib/libindus.dylib on
++ * others: the same gnss::GnssAdaptDevice, the same version 2603 -- unless the preference
+  * ForceGnssDeviceLibraryName says otherwise. Rather than depend on a preference (cfprefsd keeps what it read
+- * for _gpsd), gpsd's dlopen of libolaf is answered with this library, which is already loaded in it.
++ * for _gpsd), gpsd's dlopen of either is answered with this library, which is already loaded in it.
+  */
+ void *hk_dlopen(const char *path, int mode)
+ {
+-	if (path && strcmp(path, "/usr/lib/libolaf.dylib") == 0) {
++	if (path && (strcmp(path, "/usr/lib/libolaf.dylib") == 0 || strcmp(path, "/usr/lib/libindus.dylib") == 0)) {
+ 		Dl_info self;
+ 		if (dladdr((const void *)hk_pcie_create, &self) && self.dli_fname) {
+-			LOG("#hkgnss,dlopen,libolaf,->,%s", self.dli_fname);
++			LOG("#hkgnss,dlopen,%s,->,%s", path, self.dli_fname);
+ 			return dlopen(self.dli_fname, mode);
+ 		}
+ 	}
+diff --git a/components/location/inject_locationd_gnss.c b/components/location/inject_locationd_gnss.c
+index 76c81756..15a96d25 100644
+--- a/components/location/inject_locationd_gnss.c
++++ b/components/location/inject_locationd_gnss.c
+@@ -164,6 +164,15 @@ static const struct patch patches[] = {
+ 	{ "orientationconfig", 0x1004a7af4ULL, 10,
+ 	  { 0x52800068, 0xf90013e8, 0xf940c260, 0xf9400008, 0xf9405108, 0x9100b7e2, 0x9100b7e4, 0x910083e5, 0x52800401, 0x52800063 },
+ 	  { 0x52800063, 0xf90013e3, 0xf940c260, 0xb4000500, 0xf9400008, 0xf9405108, 0x9100b7e2, 0x9100b7e4, 0x910083e5, 0x52800401 } },
++	/*
++	 * The same three in 24B91020, the iPhone Duo's 27.2 (iPhone19,4): the same code at other addresses, read for this.
++	 * The sensors' and the step counter's are not here: they are for a phone with sensors=1.
++	 */
++	{ "bundlecheck, 24B91020", 0x1000570e0ULL, 2, { 0xeb1602bf, 0x54000300 }, { 0xb40003a0, 0xd503201f } },
++	{ "multiconst, 24B91020", 0x10170547cULL, 1, { 0x37000128 },    { 0x14000009 } },
++	{ "orientationconfig, 24B91020", 0x10049acc0ULL, 10,
++	  { 0x52800068, 0xf90013e8, 0xf940c260, 0xf9400008, 0xf9405108, 0x9100b7e2, 0x9100b7e4, 0x910083e5, 0x52800401, 0x52800063 },
++	  { 0x52800063, 0xf90013e3, 0xf940c260, 0xb4000500, 0xf9400008, 0xf9405108, 0x9100b7e2, 0x9100b7e4, 0x910083e5, 0x52800401 } },
+ };
+ 
+ static intptr_t locationd_slide;
+diff --git a/darwin/userland/xtra_fetch.m b/darwin/userland/xtra_fetch.m
+index c7decfac..f8faac84 100644
+--- a/darwin/userland/xtra_fetch.m
++++ b/darwin/userland/xtra_fetch.m
+@@ -141,11 +141,8 @@ give(NSData *data, const struct hakios_loc_xtra *before)
+ 		if (x.parts_taken >= before->parts_taken + parts) {
+ 			return 0;
+ 		}
+-		if (x.part_status > 0 && x.parts_taken < before->parts_taken + parts) {
+-			return x.part_status;
+-		}
+ 		if (x.refused > before->refused) {
+-			return 1000 + x.refused_error;
++			return x.part_status > 0 ? x.part_status : 1000 + x.refused_error;
+ 		}
+ 	}
+ 	return -1;
+diff --git a/drivers/board/loc.c b/drivers/board/loc.c
+index af4b7158..4d34cfbc 100644
+--- a/drivers/board/loc.c
++++ b/drivers/board/loc.c
+@@ -142,8 +142,9 @@ hakios_loc_apply(struct hakios_loc_state *state, const void *frame, size_t lengt
+ 		at += size;
+ 		if (data[0] == 2 && type == 2 && size == 4) {
+ 			/* a response's result: result, error */
+-			if (le16(value) != 0 && (int32_t)le16(value + 2) != next.last_error) {
++			if (le16(value) != 0 && ((int32_t)le16(value + 2) != next.last_error || message != next.last_refused)) {
+ 				next.last_error = le16(value + 2);
++				next.last_refused = message;
+ 				changed = true;
+ 			}
+ 			if (le16(value) != 0 && (message == LOC_INJECT_XTRA || message == LOC_INJECT_ORBITS)) {
+@@ -231,6 +232,11 @@ hakios_loc_apply(struct hakios_loc_state *state, const void *frame, size_t lengt
+ 	}
+ 	if (data[0] == 4 && (message == LOC_INJECT_XTRA || message == LOC_INJECT_ORBITS) && next.xtra.part_status == 0)
+ 		next.xtra.parts_taken++;
++	/* (a refused part's indication does not always say which part it was for: an SM8150's modem leaves it out) */
++	if (data[0] == 4 && (message == LOC_INJECT_XTRA || message == LOC_INJECT_ORBITS) && next.xtra.part_status > 0) {
++		next.xtra.refused++;
++		next.xtra.refused_error = 0;
++	}
+ 	if (data[0] == 4 && message == LOC_EVENT_XTRA_WANTED) next.xtra.requests++;
+ 	if (report) {
+ 		/*
+diff --git a/drivers/board/mpss.c b/drivers/board/mpss.c
+index a416ae0e..672abe20 100644
+--- a/drivers/board/mpss.c
++++ b/drivers/board/mpss.c
+@@ -5562,6 +5562,7 @@ step_qrtr(void)
+ #define DMS_SET_OPERATING_MODE  0x002e
+ #define DMS_GET_OPERATING_MODE  0x002d
+ #define DMS_ONLINE              0
++#define DMS_LOW_POWER           1
+ 
+ static struct hakios_nas_client nas;
+ static bool nas_opened;
+@@ -6641,6 +6642,7 @@ static void
+ loc_changed(__unused void *context, const struct hakios_loc_state *state)
+ {
+ 	static uint32_t told_reports;
++	static uint32_t told_refused;
+ 	static int32_t told_engine = -1, told_error;
+ 
+ 	lck_mtx_lock(&gnss_lock);
+@@ -6651,9 +6653,10 @@ loc_changed(__unused void *context, const struct hakios_loc_state *state)
+ 		told_engine = state->engine;
+ 		printf("loc: the GNSS engine is %s\n", state->engine == 1 ? "ON" : state->engine == 2 ? "off" : "?");
+ 	}
+-	if (state->last_error != told_error) {
++	if (state->last_error != told_error || state->last_refused != told_refused) {
+ 		told_error = state->last_error;
+-		printf("loc: a request was refused: QMI error %d\n", state->last_error);
++		told_refused = state->last_refused;
++		printf("loc: request %#x was refused: QMI error %d\n", state->last_refused, state->last_error);
+ 	}
+ 	{
+ 		static int32_t told_mode = -1, told_position = -1, told_time = -1;
+@@ -6683,12 +6686,14 @@ loc_changed(__unused void *context, const struct hakios_loc_state *state)
+ 		}
+ 	}
+ 	{
+-		static uint32_t told_taken, told_part, told_servers, told_requests, told_hours;
++		static uint32_t told_taken, told_part, told_xtra_refused, told_servers, told_requests, told_hours;
+ 		static int32_t told_part_status = -1, told_validity = -1;
+ 		static uint64_t told_from;
+ 		const struct hakios_loc_xtra *x = &state->xtra;
+ 
+-		if (x->parts_taken != told_taken || x->part_number != told_part || x->part_status != told_part_status) {
++		if (x->parts_taken != told_taken || x->part_number != told_part || x->part_status != told_part_status ||
++		    x->refused != told_xtra_refused) {
++			told_xtra_refused = x->refused;
+ 			told_taken = x->parts_taken;
+ 			told_part = x->part_number;
+ 			told_part_status = x->part_status;
+@@ -6744,10 +6749,8 @@ gnss_xtra_advance(void)
+ 			if (gnss_xtra_next > gnss_xtra_parts) {
+ 				end = "the receiver took every part";
+ 			}
+-		} else if (x.part_status > 0 && x.part_number == gnss_xtra_next - 1) {
+-			end = "the receiver REFUSED a part";
+ 		} else if (x.refused > gnss_xtra_refused_before) {
+-			end = "the receiver REFUSED the request";
++			end = x.part_status > 0 ? "the receiver REFUSED a part" : "the receiver REFUSED the request";
+ 		} else if (now_us() - gnss_xtra_sent_us > GNSS_XTRA_WAIT_US) {
+ 			end = "the receiver said NOTHING of a part";
+ 		} else {
+@@ -6776,7 +6779,7 @@ gnss_xtra_advance(void)
+ 		}
+ 	}
+ 	printf("loc: XTRA of %u bytes in %u parts of %u: %s (part %u, status %d; QMI error %d)\n", gnss_xtra_size,
+-	    gnss_xtra_parts, gnss_xtra_part_size, end, x.part_number, x.part_status, x.refused_error);
++	    gnss_xtra_parts, gnss_xtra_part_size, end, gnss_xtra_next - 1, x.part_status, x.refused_error);
+ 	lck_mtx_lock(&gnss_lock);
+ 	kfree_data(gnss_xtra, gnss_xtra_size);
+ 	gnss_xtra = NULL;
+@@ -7056,6 +7059,40 @@ nas_stop(void)
+ 	cellular_up = cellular_registered = cellular_bars = cellular_dbm = cellular_radio = 0;
+ }
+ 
++/*
++ * modem_gnss=1 with modem_step=10 and modem_keep=1: the modem's GNSS receiver alone, on the same thread as modem=1's.
++ * Step 11 is left out: it registers with a network, which the receiver needs nothing of (a phone in airplane mode has GPS).
++ */
++static void
++gnss_only_start(void)
++{
++	if (nas_runs || hakios_loc_client_open(&loc, &qrtr_ops, loc_changed, NULL) != 0) {
++		tell("mpss: no port for LOC: the modem's GNSS receiver is not there\n");
++		return;
++	}
++	loc_opened = true;
++	/*
++	 * The modem does not start in a mode a phone is used in (DMS on the Surface Duo says 5, shutting down). It is put in low
++	 * power, a phone's airplane mode, in which the receiver may work: nothing is sent and no network is looked for.
++	 */
++	dms_port = qrtr_open(dms_receive, dms_server, NULL);
++	if (dms_port == NULL || qrtr_lookup(dms_port, QMI_DMS, 0, 0) != 0) {
++		printf("mpss: no port for DMS: the modem stays in the mode it is in\n");
++	} else {
++		for (unsigned ms = 0; ms < 5000 && dms_port_number == 0; ms += 100) {
++			sleep_ms(100);
++		}
++		if (!dms_set_mode(DMS_LOW_POWER)) {
++			tell("mpss: the modem is NOT in low power mode: its GNSS receiver may hear nothing\n");
++		}
++	}
++	nas_start();
++	for (unsigned ms = 0; ms < 5000 && !loc.connected; ms += 100) {
++		sleep_ms(100);
++	}
++	tell("mpss: the modem's location service (GNSS) is %s\n", loc.connected ? "THERE" : "not there yet");
++}
++
+ /* ---- the steps, and their end ----------------------------------------------------------------------- */
+ 
+ static bool (*const steps[STEPS])(void) = {
+@@ -7174,6 +7211,9 @@ steps_thread(__unused void *parameter, __unused wait_result_t result)
+ 		printf("mpss: no root file system within a minute: the steps are not performed\n");
+ 	} else {
+ 		run_steps();
++		if (step == 10 && keep && dsp_started && option("modem_gnss")) {
++			gnss_only_start();
++		}
+ 	}
+ 	if (option("modem_return")) {
+ 		printf("mpss: back to the loader (modem_return)\n");
+diff --git a/include/board/loc.h b/include/board/loc.h
+index 9eda7914..587f5cbf 100644
+--- a/include/board/loc.h
++++ b/include/board/loc.h
+@@ -93,8 +93,8 @@ struct hakios_loc_xtra {
+ 	int32_t part_status;       /* the last Inject XTRA Data indication: status (-1: none) */
+ 	uint32_t part_number;      /* and the part it was for */
+ 	uint32_t parts_taken;      /* indications with status 0, all injections together */
+-	uint32_t refused;          /* Inject XTRA Data requests the receiver's response refused */
+-	int32_t refused_error;     /* the last one's QMI error (94: not supported) */
++	uint32_t refused;          /* Inject XTRA Data requests refused, by the receiver's response or by a part's indication */
++	int32_t refused_error;     /* the last response's QMI error (94: not supported); 0: it was an indication (part_status) */
+ };
+ struct hakios_loc_state {
+ 	struct hakios_gnss_fix fix;
+@@ -103,6 +103,7 @@ struct hakios_loc_state {
+ 	uint32_t fixes;            /* of them, with a position */
+ 	uint32_t technology;       /* of the last report: bit 0 satellite, 1 cell, 2 Wi-Fi, 3 sensors... */
+ 	int32_t last_error;        /* the last failed response's QMI error; 0: none */
++	uint32_t last_refused;     /* and the request it was the answer to */
+ 	struct hakios_loc_sky sky;
+ 	uint32_t sky_reports;      /* GNSS SV Info indications received */
+ 	uint32_t sky_tlv_size;     /* the last one's list, bytes: 1 + 28 a satellite when it was read */
+diff --git a/workbench/loc_xtra_test.c b/workbench/loc_xtra_test.c
+index bdbf8631..90336677 100644
+--- a/workbench/loc_xtra_test.c
++++ b/workbench/loc_xtra_test.c
+@@ -148,6 +148,11 @@ parts(void)
+ 	n = tlv(n, 0x10, &part, 2);
+ 	hakios_loc_apply(&state, frame, message(4, 0x35, n));
+ 	CHECK(state.xtra.parts_taken == 1 && state.xtra.part_number == 2 && state.xtra.part_status == 10, "refused");
++	CHECK(state.xtra.refused == 1, "a part refused is counted: %u", state.xtra.refused);
++	n = status(0, 1);                       /* a general failure, without the part's number (an SM8150's modem) */
++	hakios_loc_apply(&state, frame, message(4, 0xa7, n));
++	CHECK(state.xtra.parts_taken == 1 && state.xtra.part_status == 1 && state.xtra.refused == 2, "refused without a number: %u",
++	    state.xtra.refused);
+ }
+ 
+ static void

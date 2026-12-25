@@ -1,0 +1,158 @@
+/dts-v1/;
+
+// Microsoft Surface Duo. Started by tools/boards.py new from epsilon-merged.dts.
+// Every value here is to be checked against the device before it is relied on (Documentation/porting.md).
+/ {
+	name = "epsilon";                       // what the loader puts in /chosen/darwin-board
+	description = "Microsoft Surface Duo";
+	soc = "sm8150";
+
+	// A feature is listed once its driver has been seen to work on this board (Documentation/porting.md goes
+	// through them in the order to try). "touch-spi-hid" was seen on the phone on 2026-12-19 (taps and swipes,
+	// both panels) with touchscreen=1; boot { bootargs } keeps touchscreen=0 and tools/hakios_ram.py turns it on.
+	// "gpu-a660" is being brought up (2026-12-19): its driver does nothing without adreno=N or gpu=1.
+	// "cpufreq-epss" (2026-12-20): the SM8150's OSM blocks, boot-arg cpufreq=1; with it thermal { } below.
+	// "battery-bq27742" (2026-12-20): the two packs' fuel gauges, read only, boot-arg battery=1; gauge { } below.
+	// "modem-sm8150" (2026-12-21): the modem through TrustZone, the way to the Wi-Fi firmware; only with modem_step=N
+	// or modem=1 (tools/hakios_ram.py --modem STEP), its numbers SM8150's (board/mpss.c sm8150_defaults()).
+	// "wifi-wcn3990" (2026-12-21): the WCN3990 radio, Linux's ath10k on the SoC's bus, its firmware the modem's;
+	// wifi=1 with modem=1 (or modem_step=10 modem_keep=1); wifi { } below.
+	// "buttons-pmic" (2026-12-21): power and the two volume keys, read from the PM8150, boot-arg buttons=1; buttons { }.
+	// "slpi-sm8150" (2026-12-22): the sensor DSP, for how the two halves are folded; adsp_step=N, or adsp=1 with
+	// sensors=2 (tools/hakios_ram.py --sensors); adsp { } below.
+	features = "touch-spi-hid", "gpu-a660", "cpufreq-epss", "battery-bq27742", "modem-sm8150", "wifi-wcn3990", "buttons-pmic", "slpi-sm8150";
+
+	// The Wi-Fi radio (Linux sm8150.dtsi wifi@18800000, qcom,wcn3990-wifi).
+	wifi {
+		radio-model = <2>;              // a WCN3990, whose firmware the modem runs
+		dsp-memory = <0x8bc00000>;      // the memory for that firmware (reserved-memory wlan_mem; the vendor tree's
+		dsp-memory-size = <0x100000>;   // pil_wlan_fw_region, qcom,wlan-msa-memory): TrustZone gives it to the modem
+		board-data = "bdwlan.bin";      // the phone's own board data, in the modem partition
+	};
+
+	// Holding the processors back when hot (boot-arg thermal=2, Documentation/thermal.md): the slowest each
+	// group of cores is held back to. The Duo has no fan and no heat pipe: tools/hakios_ram.py gives
+	// thermal=2 whenever it gives cpufreq=1.
+	thermal {
+		floor-mhz = <1000 1100 1100>;
+	};
+
+	// The panel: qcom,mdss_dsi_panel_lg_v2_amoled_cmd_c3_dv ("dsi panel lg v2 amoled cmd C3 dv")
+	// "soft" until the panel's DCS brightness is verified on the Duo; the tree's values, for then:
+	// type = "dcs", panel-mode = "command", min 1, max 1023, two bytes, lsb first
+	backlight {
+		type = "soft";
+		panel-mode = "command";
+		min = <1>;
+		max = <1023>;
+		bytes = <2>;
+		byte-order = "lsb-first";
+	};
+
+	// The keys on the PMICs, for the feature "buttons-pmic": SPMI slave << 8 | the high byte of the
+	// peripheral's registers.
+	buttons {
+		pon = <0x008>;
+		pon-name = "the PM8150's power-on block";
+		volume-up = <0x0c5>;
+		volume-up-name = "GPIO6 of the PM8150";
+		// The lid: one of the Duo's two Hall sensors (ROHM BU52053NVX; the vendor image's
+		// surfaceduo_bu52053nvx_0.json: dri_irq_num 121, a pin of the SoC). Read on the phone 2026-12-21:
+		// high while open, low while the halves are folded together. The other sensor (pin 81) read low
+		// throughout and is not used.
+		lid = <121>;
+		lid-closed = <0>;
+	};
+
+	// The PMIC's real-time clock, read once at boot (rtc=0 leaves it alone): SPMI slave << 8 | the high byte
+	// of its RTC_RW block's registers.
+	rtc {
+		peripheral = <0x060>;
+		name = "the PM8150's RTC";
+	};
+
+	// The sensor DSP (SLPI), for the feature "slpi-sm8150": qcom,ssc@5c00000 of the tree, its memory-region
+	// pil_slpi_region. Its image, slpi.mdt and its parts, is the phone's own: the loader reads it from the modem
+	// partition. (The audio DSP's would be adsp.mdt at 0x8be00000, 0x01a00000 bytes: not started, no sound yet.)
+	adsp {
+		firmware = "fw";
+		memory = <0x97300000>;
+		memory-size = <0x01400000>;
+	};
+
+	// The touch digitizer of both panels, for the feature "touch-spi-hid": Microsoft's HID-over-SPI controller
+	// (the tree's d5_hid@0) on serial engine 7 of the first QUP wrapper. Its driver switches no supply: the
+	// controller's supply is PM8150 L9, which this phone's storage is on as well and the firmware leaves on, so
+	// no io-supply is named here. Where each value is from: notes/sources.md.
+	touch {
+		serial-engine = <0x0089c000>;   // qupv3_se7_spi: spi@89c000
+		clocks = <0x17004 0x17008 0x17994>; // gcc_qupv3_wrap_0_m_ahb_clk, ..._s_ahb_clk, gcc_qupv3_wrap0_s7_clk: halt_reg
+		vote-register = <0x5200c>;      // their enable_reg
+		votes = <6 7 17>;               // their enable_mask; this SoC's GCC has no wrap0 core clocks: three votes
+		bus-pins = <98 99 100 101>;     // qupv3_se7_spi's four pins, function 1 ("qup7"); the driver sets all four alike
+		interrupt = <3>;                // d5_hid's interrupt GPIO (level high, pulled down), read as a level: the driver
+		                                // reads an input only while it is high. Reads begun without it reset the controller
+		reset = <0>;                    // ts_d5_reset_assert / _deassert: low = in reset
+		analog-enable = <1>;            // ts_d5_sleep / ts_d5_active: the wake pin, whose pull-up raises the controller's
+		                                // core supply
+		// The part of a panel's range (0 to 32767 each way in a report) that iOS's picture covers. They follow the
+		// display pre-stage's window (firmware/Duo1RamPkg/DuetHandoff.h duet_window: 828x1792 at 260,4 of the
+		// 1350x1800 panel) and assume that 0 to 32767 spans the whole panel: 260 and 1088 of 1350, 4 and 1796 of
+		// 1800, times 32768. Taps and swipes landed where the owner meant them (2026-12-19); not measured.
+		coordinates-min = <6311 73>;
+		coordinates = <26409 32695>;
+	};
+
+	// The two battery packs' fuel gauges, for the feature "battery-bq27742": a TI bq27742 at 0x55 on each of two
+	// I2C buses (the tree's bq27742_g1@0x55 under i2c@884000, "pack2 battery", and under i2c@c80000, "pack1
+	// battery"; ms,fuel-gauges). A pack's values one after another. The driver only reads the gauges: the charger
+	// stays the firmware's. Clocks from gcc-sm8150.c of the Duo's kernel source, pins from the tree's
+	// qupv3_se1_i2c_active and qupv3_se17_i2c_active (function 1: "qup1", "qup17").
+	gauge {
+		serial-engines = <0x00884000 0x00c80000>;       // qupv3_se1_i2c, qupv3_se17_i2c (the third wrapper's engine 0)
+		// gcc_qupv3_wrap_0_m_ahb_clk, ..._s_ahb_clk, gcc_qupv3_wrap0_s1_clk; gcc_qupv3_wrap_2_m_ahb_clk, ..._s_ahb_clk,
+		// gcc_qupv3_wrap2_s0_clk: halt_reg
+		clocks = <0x17004 0x17008 0x17274  0x1e004 0x1e008 0x1e144>;
+		vote-registers = <0x5200c 0x52014>;             // their enable_reg
+		votes = <6 7 11  2 1 4>;                        // their enable_mask
+		bus-pins = <114 115  55 56>;                    // SDA, SCL of each
+		address = <0x55>;
+		// Whether something is on the USB port: the PM8150B's SMB5 charger, its USB input block (the tree's
+		// qcom,usb-chgpth@1300 of qcom,pm8150b@2, "usbin-plugin"). SPMI slave << 8 | the high byte of its registers.
+		usb-in = <0x213>;
+	};
+
+	// The microphones' codec, for the feature "mic-wcd938x": its reset pin is from the tree.
+	mic {
+		codec-reset = <143>;
+	};
+
+	// The GPU, for the feature "gpu-a660": an Adreno 640 (chip 0x06040001), which the driver treats as an A640
+	// by its chip id. From qcom,kgsl-3d0@2C00000 of epsilon-merged.dts (speed bin 0's qcom,gpu-pwrlevels, the
+	// levels of gpu_opp_table_v2) and Linux's adreno-gpulist.h for the A640 (recalled, not yet checked against
+	// the file: gmem, primitive-fifo, hang-cycles). Firmware: a640_gmu.bin, a630_sqe.fw, a640_zap.* of the
+	// Duo's own vendor partition (sources.json sm8150_gpu_reference firmware).
+	gpu {
+		model = "Adreno 640";
+		chip-id = <0x06040001>;         // qcom,chipid
+		firmware = "fw";                // the small image's fw/ (tools/hakios_ram.py puts the four files there)
+		gmem-kb = <1024>;
+		primitive-fifo = <0x00200000>;
+		hang-cycles = <0x1fffff>;
+		speed-fuse = <0x4130>;          // qcom,gpu-speed-bin = <0x4130 0xe0000000 0x1d>: a word, bits 31:29
+		gaming-fuse = <0>;              // none on this chip
+		highest-bank-bit = <15>;        // qcom,highest-bank-bit
+		gcc-debug-gpucc = <0>;          // not known for this SoC yet: step 5 cannot measure the GPU's clocks
+		zap-must-authenticate;
+		speeds-khz = <257000 345000 427000 499200 585000>; // speed bin 0, slowest first
+		speed-levels = <64 128 192 224 256>; // gpu_opp_table_v2's opp-microvolt less one (the vendor's +1)
+		default-speed = <1>;            // 257 MHz: what the earlier A640 driver ran this phone's GPU at
+	};
+
+	// How tools/boot.py --hakios and ./bench start this phone: the Duo 1 answers "surfaceduo" in fastboot
+	boot {
+		fastboot-product = "surfaceduo";
+		cpus = <8>;
+		bootargs = "gpu=0", "wifi=0", "adsp=0", "touchscreen=0", "backlight=0";     // the first boots: nothing driven
+	};
+};

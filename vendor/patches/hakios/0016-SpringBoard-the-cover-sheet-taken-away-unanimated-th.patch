@@ -1,0 +1,91 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: rvbcrs <11782065+rvbcrs@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 07:10:38 +0100
+Subject: [PATCH 16/48] SpringBoard: the cover sheet taken away unanimated; the
+ Duo's status bar turns
+
+The fallback dismissal of the cover sheet is not animated: animated, it never
+ended on 24B91020, and its "CoverSheet transition" deferral held back every
+turn of the screen.
+
+On the iPhone Duo's inner display (24B91020, screen type 0x20) the traits
+arbiter turns the status bar's window, which UIKit does only through its root
+view controller. -[SBStatusBarWindow setStatusBar:] installs one only when the
+window scene's screen type is 0x20, but UIKit gives the bar before the window
+has its scene: the status bar stayed upright on the turned home screen. Once
+the window has its scene (-windowSceneDidConnect:) the bar is given again.
+---
+ userland/userland/src/inject_sb.c | 40 +++++++++++++++++++++++++++++--
+ 1 file changed, 38 insertions(+), 2 deletions(-)
+
+diff --git a/userland/userland/src/inject_sb.c b/userland/userland/src/inject_sb.c
+index 81b1df66..2934cc19 100644
+--- a/userland/userland/src/inject_sb.c
++++ b/userland/userland/src/inject_sb.c
+@@ -619,14 +619,16 @@ unlock(void)
+ 		say("hakios: unlock: asked, answer %d\n", done);
+ 		/*
+ 		 * iOS 27 answers NO here (24B119 and 24B91020 alike) and the lock screen stays. Then it is taken away
+-		 * as a swipe up takes it, on a phone without a passcode: the cover sheet dismissed.
++		 * as a swipe up takes it, on a phone without a passcode: the cover sheet dismissed. Not animated: the
++		 * animated dismissal never ended here (the presentation manager transitioning for good), and its
++		 * deferral "CoverSheet transition" then held every turn of the screen back (24B91020, 20.12).
+ 		 */
+ 		if (!done && class_getInstanceMethod(object_getClass(manager), cover) != NULL &&
+ 		    (sheet = ((id (*)(id, SEL))objc_msgSend)(manager, cover)) != NULL &&
+ 		    class_getInstanceMethod(object_getClass(sheet), presented) != NULL &&
+ 		    class_getInstanceMethod(object_getClass(sheet), present) != NULL &&
+ 		    ((BOOL (*)(id, SEL))objc_msgSend)(sheet, presented)) {
+-			((void (*)(id, SEL, BOOL, BOOL, id))objc_msgSend)(sheet, present, NO, YES, NULL);
++			((void (*)(id, SEL, BOOL, BOOL, id))objc_msgSend)(sheet, present, NO, NO, NULL);
+ 			say("hakios: unlock: the cover sheet dismissed\n");
+ 		}
+ 	}
+@@ -755,6 +757,38 @@ switcher_wallpaper_overlay(id self, SEL selector)
+ 	}
+ }
+ 
++/*
++ * The status bar of a display that turns as an iPad's does, on a phone: the iPhone Duo's inner display,
++ * screen type 0x20 (24B91020). Its window turns by the traits arbiter (SBTraitsParticipantRoleStatusBar),
++ * through UIKit, which turns a window only by its root view controller. -[SBStatusBarWindow setStatusBar:]
++ * gives it one (_SBStatusBarWindowRootViewController) when -_sbStatusBarWindowShouldRotate holds, which on a
++ * phone asks the window scene's sbhScreenType. UIKit makes the embedded display's status bar window and
++ * gives it its bar before SBWindowSceneStatusBarManager gives it SB-main: the bar asked without a scene, the
++ * window got no root view controller, and the status bar stayed upright on a turned home screen (20.12).
++ * Once the window has its scene the bar is given again, the way -setStatusBar: itself does it.
++ */
++static void (*original_status_bar_scene_connected)(id self, SEL selector, id scene);
++
++static void
++status_bar_scene_connected(id self, SEL selector, id scene)
++{
++	SEL root = sel_registerName("rootViewController"), rotates = sel_registerName("_sbStatusBarWindowShouldRotate");
++	SEL bar_get = sel_registerName("statusBar"), bar_set = sel_registerName("setStatusBar:");
++	id bar;
++
++	original_status_bar_scene_connected(self, selector, scene);
++	if (((id (*)(id, SEL))objc_msgSend)(self, root) == NULL && class_getInstanceMethod(object_getClass(self), rotates) &&
++	    ((BOOL (*)(id, SEL))objc_msgSend)(self, rotates) &&
++	    (bar = ((id (*)(id, SEL))objc_msgSend)(self, bar_get)) != NULL) {
++		CFRetain(bar);
++		((void (*)(id, SEL, id))objc_msgSend)(self, bar_set, NULL);
++		((void (*)(id, SEL, id))objc_msgSend)(self, bar_set, bar);
++		CFRelease(bar);
++		say("hakios: the status bar given again, with its window's scene: its window turns (%s)\n",
++		    ((id (*)(id, SEL))objc_msgSend)(self, root) != NULL ? "a root view controller" : "STILL none");
++	}
++}
++
+ /*
+  * SIRI'S ORB, which is where SpringBoard dies on this port.
+  *
+@@ -1992,6 +2026,8 @@ hakios_springboard_init(void)
+ 	    0x1c507e0fcUL, (IMP)poster_switcher_allowed, (IMP *)&original_poster_switcher_allowed);
+ 	replace_method("SBAppSwitcherPageView", "_createOrDestroyWallpaperOverlayView", 0x1c4af7860UL,
+ 	    (IMP)switcher_wallpaper_overlay, (IMP *)&original_switcher_wallpaper_overlay);
++	replace_method("SBStatusBarWindow", "windowSceneDidConnect:", 0x225717a64UL /* 24B91020 */,
++	    (IMP)status_bar_scene_connected, (IMP *)&original_status_bar_scene_connected);
+ 	/*
+ 	 * Battery hooks on UIDevice: these are the methods every app and SpringBoard itself calls, so
+ 	 * hooking them here in the SpringBoard process covers both the status bar and any app that

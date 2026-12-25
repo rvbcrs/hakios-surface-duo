@@ -1,0 +1,134 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: rvbcrs <11782065+rvbcrs@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 11:31:06 +0100
+Subject: [PATCH 46/48] apfs: the device is held by a use count while it is
+ mounted
+
+The iocount of the lookup was kept for as long as the volume was mounted. Turning the system off unmounts /dev before
+"/", by force, and that waits for the iocounts of everything in it: for ever, for the device "/" is on. XNU's own
+mount() holds a use count, and so does this now.
+
+Seen on a Surface Duo: iOS 27.2 turned off by its slider goes on to "CPU halted"; it stayed at the spinner before.
+---
+ fs/apfs/apfs_rw.c     |  7 +++----
+ fs/apfs/apfs_vfsops.c | 33 +++++++++++++++++++++------------
+ 2 files changed, 24 insertions(+), 16 deletions(-)
+
+diff --git a/fs/apfs/apfs_rw.c b/fs/apfs/apfs_rw.c
+index 70a907ba..3b023a71 100644
+--- a/fs/apfs/apfs_rw.c
++++ b/fs/apfs/apfs_rw.c
+@@ -2466,7 +2466,7 @@ rw_free(struct apfs_rwmount *rm)
+ }
+ 
+ /*
+- * DEVVP (opened here, its iocount ours from now on: dropped at unmount, or on a failure) mounted read-write: the
++ * DEVVP (opened here; its use count is ours once mounted, and dropped at unmount) mounted read-write: the
+  * container's live checkpoint read, VOLUME (the first if -1) opened, the orphans a crash left purged.
+  */
+ int
+@@ -2479,13 +2479,11 @@ apfs_rw_mount(mount_t mp, vnode_t devvp, const char *path, int volume, vfs_conte
+ 	int error;
+ 
+ 	if ((error = VNOP_OPEN(devvp, FREAD | FWRITE, ctx)) != 0) {
+-		vnode_put(devvp);
+ 		return error;
+ 	}
+ 	if (VNOP_IOCTL(devvp, DKIOCGETBLOCKSIZE, (caddr_t)&devblock, 0, ctx) != 0 || devblock == 0 || devblock > 4096 ||
+ 	    4096 % devblock != 0) {
+ 		(void)VNOP_CLOSE(devvp, FREAD | FWRITE, ctx);
+-		vnode_put(devvp);
+ 		return ENXIO;
+ 	}
+ 	rm = kalloc_type(struct apfs_rwmount, Z_WAITOK | Z_ZERO | Z_NOFAIL);
+@@ -2529,7 +2527,6 @@ apfs_rw_mount(mount_t mp, vnode_t devvp, const char *path, int volume, vfs_conte
+ 		printf("apfs-rw: %s: not mounted read-write (%d, %s)\n", path, error, rm->rm_w.why != NULL ? rm->rm_w.why : "");
+ 		rw_free(rm);
+ 		(void)VNOP_CLOSE(devvp, FREAD | FWRITE, ctx);
+-		vnode_put(devvp);
+ 		return error;
+ 	}
+ 
+@@ -2596,6 +2593,8 @@ apfs_rw_unmount(mount_t mp, int mntflags, vfs_context_t ctx)
+ 		}
+ 	}
+ 	lck_mtx_unlock(&apfs_rw_list_lock);
++	vnode_getalways(rm->rm_devvp);
++	vnode_rele(rm->rm_devvp);
+ 	(void)VNOP_CLOSE(rm->rm_devvp, FREAD | FWRITE, ctx);
+ 	vnode_put(rm->rm_devvp);
+ 	vfs_setfsprivate(mp, NULL);
+diff --git a/fs/apfs/apfs_vfsops.c b/fs/apfs/apfs_vfsops.c
+index a4ae4004..e48a90cf 100644
+--- a/fs/apfs/apfs_vfsops.c
++++ b/fs/apfs/apfs_vfsops.c
+@@ -1238,7 +1238,7 @@ apfs_mount(mount_t mp, vnode_t devvp, user_addr_t data, vfs_context_t ctx)
+ 		/* nothing about a mounted volume can change, least of all to read-write */
+ 		return vfs_iswriteupgrade(mp) ? EROFS : 0;
+ 	}
+-	bool rw = false;
++	bool rw = false, used = false;
+ 	if (devvp != NULLVP) {
+ 		/* mounted as the root: VFS found the device and owns the vnode */
+ 		return apfs_mountroot(mp, devvp, ctx);
+@@ -1283,11 +1283,20 @@ apfs_mount(mount_t mp, vnode_t devvp, user_addr_t data, vfs_context_t ctx)
+ 	if (error == 0 && !vnode_isblk(vp)) {
+ 		error = ENOTBLK;
+ 	}
++	if (error == 0) {
++		/*
++		 * The device is held by a use count for as long as the volume is mounted, as XNU's own mount() holds
++		 * a local file system's, and the lookup's iocount is dropped below.  An iocount is for the length of
++		 * an operation: turning the system off unmounts /dev before "/", by force, and that waits for the
++		 * iocounts of everything in it -- for ever, for the device "/" is on.
++		 */
++		error = vnode_ref(vp);
++		used = (error == 0);
++	}
+ 	if (error == 0 && rw && !vfs_isrdonly(mp)) {
+-		/* the volume to be written: its own layer (the device's iocount goes with it) */
++		/* the volume to be written: its own layer (the device's use count goes with it) */
+ 		error = apfs_rw_mount(mp, vp, path, volume, ctx);
+-		kfree_data(path, MAXPATHLEN);
+-		return error;
++		goto out;
+ 	}
+ 	if (error == 0 && !vfs_isrdonly(mp)) {
+ 		/* anything else is read only, as it always was */
+@@ -1307,10 +1316,6 @@ apfs_mount(mount_t mp, vnode_t devvp, user_addr_t data, vfs_context_t ctx)
+ 			error = 0;
+ 		}
+ 		if (error == 0) {
+-			/*
+-			 * The iocount from the lookup is kept for as long as the volume is
+-			 * mounted; apfs_unmount() closes and drops it.
+-			 */
+ 			error = apfs_mount_common(mp, vp, ctx, container, volume);
+ 			if (error == 0) {
+ 				APFS_MP(mp)->am_owns_devvp = true;
+@@ -1331,10 +1336,12 @@ apfs_mount(mount_t mp, vnode_t devvp, user_addr_t data, vfs_context_t ctx)
+ 				(void)VNOP_CLOSE(vp, FREAD, ctx);
+ 			}
+ 		}
+-		if (error != 0) {
+-			vnode_put(vp);
+-		}
+-	} else if (vp != NULLVP) {
++	}
++out:
++	if (error != 0 && used) {
++		vnode_rele(vp);
++	}
++	if (vp != NULLVP) {
+ 		vnode_put(vp);
+ 	}
+ 	kfree_data(path, MAXPATHLEN);
+@@ -1366,6 +1373,8 @@ apfs_unmount(mount_t mp, int mntflags, vfs_context_t ctx)
+ 	lck_mtx_unlock(&apfs_pool_lock);
+ 	vfs_setfsprivate(mp, NULL);
+ 	if (am->am_owns_devvp && am->am_devvp != NULLVP) {
++		vnode_getalways(am->am_devvp);          /* (as XNU's dounmount() does it) */
++		vnode_rele(am->am_devvp);
+ 		if (!am->am_shares_devvp) {
+ 			(void)VNOP_CLOSE(am->am_devvp, FREAD, ctx);
+ 		}

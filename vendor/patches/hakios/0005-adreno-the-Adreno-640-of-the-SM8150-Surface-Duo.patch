@@ -1,0 +1,742 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: rvbcrs <11782065+rvbcrs@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 09:00:20 +0100
+Subject: [PATCH 05/48] adreno: the Adreno 640 of the SM8150 (Surface Duo)
+
+A board whose gpu { } names chip 6.4 (0x0604xxxx) runs the 22 steps with the
+A640's values where they differ from the A660 family's:
+
+- GPU clock controller without hub and cb clocks; the GCC vote register at
+  0x52004; gx_domain_misc at 0x1508; speed bin in bits 31:29 of its fuse word;
+  a 64 KiB SMMU; no cx_misc; no frequency counter yet.
+- GMU memory at the A640's addresses (DTCM 0x40000, icache and dcache,
+  dummy page, log, HFI); HFI queues with rx/tx watermark and rx_request.
+- The a640 RSCC and PDC programs, written before the GMU starts, with the
+  rail addresses read from the command database (gfx.lvl is 0x30050 on the
+  Surface Duo, not 0x30090), and the GMU chip id 0x06040100.
+- fw_init_result 0xbabeface (the old firmware's start value) has the failed
+  bits 0xe00 set: GMU_HAS_FAILED() does not count it, so hfi_send waits for
+  its answer instead of giving up after 100 us.
+- Linux's a640 bus table, its BCM addresses resolved by name; HFI "start"
+  before the vote, as a6xx_hfi_start sends it; bus index 0.
+- SMMU stream 0 with mask 0x401, the only one the hypervisor takes for the
+  3D core; no separate stream 1.
+- Zap shader at the Surface Duo's pil_gpu_region (0x98715000).
+- hw_init: GMEM range at 1 MB, UBWC from the board's highest bank bit, no
+  LPAC FIFO, CHICKEN_DBG, APRIV or RB_DBG_ECO_CNTL; RB_CCU_CNTL 0x10000000.
+- Register protection is left off on the A640 until Linux's a630_protect
+  table is ported.
+
+Values from Linux's a6xx driver and from vayu_adreno.c (nomorecoolnicknames,
+APSL 2.0 / MIT). Seen on a Surface Duo 1: all 22 steps, a GPU-filled picture
+on the panel, and gpu=1 keeps the GPU for the system.
+---
+ drivers/board/adreno.c         | 338 +++++++++++++++++++++++++++------
+ drivers/board/adreno_profile.h |   2 +
+ 2 files changed, 284 insertions(+), 56 deletions(-)
+
+diff --git a/drivers/board/adreno.c b/drivers/board/adreno.c
+index bda3ac36..3f6af80e 100644
+--- a/drivers/board/adreno.c
++++ b/drivers/board/adreno.c
+@@ -116,6 +116,12 @@
+ #include "time.h"
+ 
+ static const struct adreno_board_profile *gpu_profile;
++#define A640 (gpu_profile != NULL && gpu_profile->a640)        /* the SM8150's Adreno 640 (adreno_profile.h) */
++/* the firmware's names: the A640's microcode is the A630's file (Linux's adreno-gpulist.h) */
++#define FW_GMU     (A640 ? "a640_gmu.bin" : "a660_gmu.bin")
++#define FW_SQE     (A640 ? "a630_sqe.fw" : "a660_sqe.fw")
++#define FW_ZAP_MDT (A640 ? "a640_zap.mdt" : "a660_zap.mdt")
++#define FW_ZAP_B02 (A640 ? "a640_zap.b02" : "a660_zap.b02")
+ 
+ static uint32_t last_step, skip_steps, pause_ms = 2200, fine, watch_seconds = 20;
+ static uint32_t step;                   /* the one being performed */
+@@ -333,7 +339,8 @@ wait_for(struct block *b, uint32_t offset, uint32_t mask, uint32_t value, uint32
+  * gcc-sc7280.c. The touch screen driver uses this controller too.
+  */
+ static struct block gcc = { "gcc", 0, 0x80000 };                        /* soc: clocks { } gcc */
+-#define GCC_PLL_VOTE            0x52000         /* bit 15: gcc_gpu_gpll0_clk_src (600 MHz), bit 16: ..._div_clk_src (300 MHz) */
++#define GCC_PLL_VOTE            (A640 ? 0x52004 : 0x52000) /* bit 15: gcc_gpu_gpll0_clk_src (600 MHz), bit 16: ..._div_clk_src
++                                                    * (300 MHz); the SM8150's is a word further on (gcc-sm8150.c) */
+ #define GCC_PLL_VOTE_GPU_DIV    (1u << 16)
+ #define GCC_GPU_CFG_AHB_CBCR    0x71004
+ #define GCC_GPU_MEMNOC_GFX_CBCR 0x7100c
+@@ -434,6 +441,14 @@ step_fuses(void)
+ {
+ 	uint32_t bin, gaming;
+ 
++	if (A640) {
++		/* qcom,gpu-speed-bin = <0x4130 0xe0000000 0x1d>: a word already in the corrected copy, bits 31 to 29 */
++		announce("read the GPU's speed bin (a word of the fuses, 0x4130 into them)");
++		bin = get(&qfprom, "speed bin", QFPROM_GPU_SPEED_BIN);
++		speed_bin = bin >> 29;
++		printf("adreno: %u: speed bin %u: %s\n", step, speed_bin, gpu_profile->model);
++		return true;
++	}
+ 	announce("read the GPU's fuses in the error-corrected copy (0x784000), which Linux reads");
+ 	bin = get8(&qfprom, "speed bin, low", QFPROM_CORRECTED + QFPROM_GPU_SPEED_BIN);
+ 	bin |= get8(&qfprom, "speed bin, high", QFPROM_CORRECTED + QFPROM_GPU_SPEED_BIN + 1) << 8;
+@@ -478,7 +493,7 @@ static struct block gpucc = { "gpucc", 0, 0x9000 };                     /* soc:
+ #define GPUCC_HUB_RCGR          0x117c          /* gpu_cc_hub_clk_src */
+ #define GPUCC_HUB_CX_INT_CBCR   0x1204          /* gpu_cc_hub_cx_int_clk */
+ #define GPUCC_CX_HW_CTRL        0x1540          /* dt: gpu_cx_hw_ctrl: bit 31 is where the vendor's driver sees CX come on */
+-#define GPUCC_GX_DOMAIN_MISC    0x158c          /* dt: gpu_gx_domain_addr */
++#define GPUCC_GX_DOMAIN_MISC    (A640 ? 0x1508 : 0x158c) /* dt: gpu_gx_domain_addr (the SM8150's: syscon@0x2c91508) */
+ #define GPUCC_SMMU_VOTE_CBCR    0x5000          /* gpu_cc_hlos1_vote_gpu_smmu_clk: our vote for the SMMU's clock */
+ 
+ #define GDSC_SW_COLLAPSE        (1u << 0)       /* a power switch's control register (gdsc.c): off, by software */
+@@ -508,16 +523,20 @@ step_gpucc(void)
+ 	get(&gpucc, "pll1 multiplier", GPUCC_PLL1_MODE + 4);
+ 	get(&gpucc, "gmu_clk_src command", GPUCC_GMU_RCGR);
+ 	get(&gpucc, "gmu_clk_src source", GPUCC_GMU_RCGR + 4);
+-	get(&gpucc, "hub_clk_src command", GPUCC_HUB_RCGR);
+-	get(&gpucc, "hub_clk_src source", GPUCC_HUB_RCGR + 4);
++	if (!A640) {                    /* (the SM8150's GPU clock controller has no hub clocks and no cb clock) */
++		get(&gpucc, "hub_clk_src command", GPUCC_HUB_RCGR);
++		get(&gpucc, "hub_clk_src source", GPUCC_HUB_RCGR + 4);
++	}
+ 	get(&gpucc, "cxo_aon", GPUCC_CXO_AON_CBCR);
+ 	get(&gpucc, "gx_gmu", GPUCC_GX_GMU_CBCR);
+ 	get(&gpucc, "ahb", GPUCC_AHB_CBCR);
+ 	get(&gpucc, "cx_gmu", GPUCC_CX_GMU_CBCR);
+ 	get(&gpucc, "cxo", GPUCC_CXO_CBCR);
+-	get(&gpucc, "cb", GPUCC_CB_CBCR);
+-	get(&gpucc, "hub_aon", GPUCC_HUB_AON_CBCR);
+-	get(&gpucc, "hub_cx_int", GPUCC_HUB_CX_INT_CBCR);
++	if (!A640) {
++		get(&gpucc, "cb", GPUCC_CB_CBCR);
++		get(&gpucc, "hub_aon", GPUCC_HUB_AON_CBCR);
++		get(&gpucc, "hub_cx_int", GPUCC_HUB_CX_INT_CBCR);
++	}
+ 	get(&gpucc, "smmu vote", GPUCC_SMMU_VOTE_CBCR);
+ 	return true;
+ }
+@@ -683,6 +702,23 @@ step_clocks(void)
+ 		return false;
+ 	}
+ 
++	if (A640) {
++		/*
++		 * gpucc-sm8150: no hub and no cb clock. The GMU's at 200 MHz from the same tap, and the clocks the
++		 * earlier A640 driver on this phone turned on: cxo_aon, cxo, ahb, crc_ahb, cx_gmu, cx_snoc_dvm, sleep.
++		 * The SoC's frequency counter is not set up for this SoC (gcc-debug-gpucc): the status bits are taken.
++		 */
++		announce("in the GPU's clock controller (SM8150): the GMU's clock to 200 MHz, and the CX half's clocks on");
++		return clock_source("gmu_clk_src", GPUCC_GMU_RCGR, RCG_GPLL0_DIV(3)) &&
++		    clock_on(&gpucc, "cxo_aon", GPUCC_CXO_AON_CBCR, true) &&
++		    clock_on(&gpucc, "cxo", GPUCC_CXO_CBCR, true) &&
++		    clock_on(&gpucc, "ahb", GPUCC_AHB_CBCR, false) &&
++		    clock_on(&gpucc, "crc_ahb", 0x107c, true) &&
++		    clock_on(&gpucc, "cx_gmu", GPUCC_CX_GMU_CBCR, true) &&
++		    clock_on(&gpucc, "cx_snoc_dvm", 0x108c, true) &&
++		    clock_on(&gpucc, "sleep", 0x1090, true) &&
++		    clock_on(&gpucc, "smmu vote", GPUCC_SMMU_VOTE_CBCR, false);
++	}
+ 	announce("in the GPU's clock controller: the GMU's clock to 200 MHz, the hub's to 150 MHz");
+ 	if (!clock_source("gmu_clk_src", GPUCC_GMU_RCGR, RCG_GPLL0_DIV(3)) ||       /* 300 MHz / 1.5 */
+ 	    !clock_source("hub_clk_src", GPUCC_HUB_RCGR, RCG_GPLL0_DIV(4))) {       /* 300 MHz / 2 */
+@@ -770,6 +806,10 @@ measure(uint32_t select)
+ {
+ 	uint32_t hz;
+ 
++	if (A640) {
++		return MEASURE_FAILED;  /* ponytail: the SM8150's debug multiplexers are not known here (gcc-debug-gpucc) */
++	}
++
+ 	lck_mtx_lock(&measure_lock);
+ 	hz = measure_locked(select);
+ 	lck_mtx_unlock(&measure_lock);
+@@ -901,6 +941,9 @@ cx_ready(void)
+ 		    cx_is_on() ? "on" : "off", gmu_clock);
+ 		return false;
+ 	}
++	if (A640) {
++		return true;            /* (no frequency counter for this SoC: cx_gmu's status bit is what there is) */
++	}
+ 	ahb_hz = measure_quietly(GPUCC_DEBUG_AHB);
+ 	if (ahb_hz == MEASURE_FAILED) {
+ 		printf("adreno: %u: the frequency counter did not finish (step 5 shows whether it works)\n", step);
+@@ -993,8 +1036,10 @@ step_first_words(void)
+ 	get(&gbif, "scache_cntl0", GBIF_SCACHE_CNTL0);
+ 	get(&gbif, "halt", GBIF_HALT);
+ 	get(&gbif, "halt_ack", GBIF_HALT_ACK);
+-	get(&cx_misc, "system_cache_cntl_0", CX_MISC_SYSTEM_CACHE_CNTL_0);
+-	get(&cx_misc, "system_cache_cntl_1", CX_MISC_SYSTEM_CACHE_CNTL_1);
++	if (!A640) {                    /* (the A640 has no cx_misc region) */
++		get(&cx_misc, "system_cache_cntl_0", CX_MISC_SYSTEM_CACHE_CNTL_0);
++		get(&cx_misc, "system_cache_cntl_1", CX_MISC_SYSTEM_CACHE_CNTL_1);
++	}
+ 	return true;
+ }
+ 
+@@ -1205,7 +1250,12 @@ step_gmu_memory(void)
+ 
+ #define SMMU_S2CR_FAULT         (2u << 16)
+ #define SMMU_SMR_VALID          (1u << 31)
+-#define SMMU_STREAM_MASK        0x400           /* dt: the second cell of every "iommus" of this SMMU */
++/*
++ * dt: the second cell of every "iommus" of this SMMU; the hypervisor takes no other. The SM8150's has 0x401 for the 3D
++ * core's stream 0 (gfx3d_user: streams 0 and 1 in one entry; 0x400 reads back 0 there) and 0x400 for the GMU's.
++ */
++#define SMMU_STREAM_MASK        0x400
++#define SMMU_MASK_OF(stream)    (A640 && (stream) == 0 ? 0x401u : SMMU_STREAM_MASK)
+ #define SMMU_SCTLR_ON           (1u << 0 | 1u << 1 | 1u << 2 | 1u << 5 | 1u << 12) /* on; faults recorded, no interrupt */
+ 
+ /* Push what this processor has written to a stretch of memory out of its cache, and forget it: the GPU block reads memory. */
+@@ -1422,8 +1472,8 @@ static bool
+ space_stream(struct gpu_space *space, uint32_t match, uint32_t stream)
+ {
+ 	put(&smmu, "s2cr", SMMU_S2CR(match), space->context);
+-	put(&smmu, "smr", SMMU_SMR(match), SMMU_SMR_VALID | SMMU_STREAM_MASK << 16 | stream);
+-	if (get(&smmu, "smr", SMMU_SMR(match)) != (SMMU_SMR_VALID | SMMU_STREAM_MASK << 16 | stream) ||
++	put(&smmu, "smr", SMMU_SMR(match), SMMU_SMR_VALID | SMMU_MASK_OF(stream) << 16 | stream);
++	if (get(&smmu, "smr", SMMU_SMR(match)) != (SMMU_SMR_VALID | SMMU_MASK_OF(stream) << 16 | stream) ||
+ 	    (get(&smmu, "s2cr", SMMU_S2CR(match)) & 0x300ff) != space->context) {
+ 		printf("adreno: %u: the SMMU did not take what was written: stream %u is not going through context %u\n", step,
+ 		    stream, space->context);
+@@ -1463,10 +1513,10 @@ space_on(struct gpu_space *space, uint32_t match, uint32_t stream)
+ 	}
+ 	put(&smmu, "cb sctlr", context + SMMU_CB_SCTLR, SMMU_SCTLR_ON | space->control);
+ 	put(&smmu, "s2cr", SMMU_S2CR(match), space->context);
+-	put(&smmu, "smr", SMMU_SMR(match), SMMU_SMR_VALID | SMMU_STREAM_MASK << 16 | stream);
++	put(&smmu, "smr", SMMU_SMR(match), SMMU_SMR_VALID | SMMU_MASK_OF(stream) << 16 | stream);
+ 
+ 	/* the global ones are the hypervisor's to grant: see what it made of them */
+-	if (get(&smmu, "smr", SMMU_SMR(match)) != (SMMU_SMR_VALID | SMMU_STREAM_MASK << 16 | stream) ||
++	if (get(&smmu, "smr", SMMU_SMR(match)) != (SMMU_SMR_VALID | SMMU_MASK_OF(stream) << 16 | stream) ||
+ 	    (get(&smmu, "s2cr", SMMU_S2CR(match)) & 0x300ff) != space->context ||
+ 	    (get(&smmu, "cbar", smmu_page + SMMU_CBAR(space->context)) & 0x30000) != (SMMU_CBAR_STAGE_1 & 0x30000) ||
+ 	    !(get(&smmu, "cb sctlr", context + SMMU_CB_SCTLR) & 1) ||
+@@ -1625,7 +1675,7 @@ zap_header(uint64_t *phys)
+ 	uint64_t size = 0;
+ 	uint32_t segments, hashes;
+ 
+-	header = image_file(gpu_profile ? gpu_profile->firmware_directory : "fw", "a660_zap.mdt", &size);
++	header = image_file(gpu_profile ? gpu_profile->firmware_directory : "fw", FW_ZAP_MDT, &size);
+ 	if (header == NULL) {
+ 		return false;
+ 	}
+@@ -1690,11 +1740,22 @@ step_zap_signature(void)
+  * message protocol ("HFI").
+  */
+ #define GMU_ITCM_ADDRESS        0x00000000u
+-#define GMU_DTCM_ADDRESS        0x10004000u     /* a6xx_gmu_fw_load: the 650 family's */
++#define GMU_DTCM_ADDRESS        (A640 ? 0x00040000u : 0x10004000u) /* a6xx_gmu_fw_load: the 650 family's; the A640's */
+ #define GMU_TCM_SIZE            0x4000u
+-#define GMU_LOG_ADDRESS         0x60002000u     /* after the two pages the firmware asks for at 0x60000000 */
++#define GMU_LOG_ADDRESS         (A640 ? 0x60010000u : 0x60002000u) /* after the two pages the firmware asks for at
++                                                 * 0x60000000 (the A640's: clear of its dummy page; vayu_adreno.c) */
+ #define GMU_LOG_SIZE            0x4000u
+-#define GMU_HFI_ADDRESS         0x60006000u
++#define GMU_HFI_ADDRESS         (A640 ? 0x60020000u : 0x60006000u)
++/*
++ * The A640's GMU (vayu_adreno.c of the POCO X3 Pro port, an Adreno 640 on the SM8150, from which the A640's
++ * parts of steps 13 to 16 are taken; APSL 2.0 / MIT): besides its 16K of code and data it wants 240 KB of
++ * instruction and of data cache in its own address space, and one dummy page at 0x60000000 (a6xx_gmu.c),
++ * which its firmware file fills but does not ask for.
++ */
++#define GMU_ICACHE_ADDRESS      0x00004000u
++#define GMU_DCACHE_ADDRESS      0x00044000u
++#define GMU_CACHE_SIZE          (0x40000u - 0x4000u)
++#define GMU_DUMMY_ADDRESS       0x60000000u
+ #define GMU_STREAM              5
+ #define GMU_MATCH               1               /* entry of the stream table; 0 is kept for the 3D core */
+ 
+@@ -1725,12 +1786,19 @@ step_gmu_space(void)
+ 		return false;
+ 	}
+ 	announce("find the GMU's firmware, fw/a660_gmu.bin, in the small image, and make the memory it asks for");
+-	gmu_firmware = image_file(gpu_profile ? gpu_profile->firmware_directory : "fw", "a660_gmu.bin", &gmu_firmware_size);
++	gmu_firmware = image_file(gpu_profile ? gpu_profile->firmware_directory : "fw", FW_GMU, &gmu_firmware_size);
+ 	if (gmu_firmware == NULL) {
+ 		return false;
+ 	}
++	if (A640 && (!block_new(&gmu_space, &gmu_blocks[gmu_block_count++], GMU_ICACHE_ADDRESS, GMU_CACHE_SIZE, PTE_GMU) ||
++	    !block_new(&gmu_space, &gmu_blocks[gmu_block_count++], GMU_DCACHE_ADDRESS, GMU_CACHE_SIZE, PTE_GMU) ||
++	    !block_new(&gmu_space, &gmu_blocks[gmu_block_count++], GMU_DUMMY_ADDRESS, PAGE_SIZE, PTE_GMU))) {
++		printf("adreno: %u: cannot make the A640 GMU's caches\n", step);
++		return false;
++	}
+ 	for (uint64_t at = 0; at + sizeof(struct gmu_firmware_block) <= gmu_firmware_size;) {
+ 		struct gmu_firmware_block block;
++		bool made = false;
+ 
+ 		memcpy(&block, gmu_firmware + at, sizeof(block));
+ 		at += sizeof(block) + block.size;
+@@ -1742,6 +1810,13 @@ step_gmu_space(void)
+ 		    in_tcm(block.address)) {
+ 			continue;
+ 		}
++		for (unsigned i = 0; i < gmu_block_count; i++) {        /* (the A640's caches: made above already) */
++			made = made || (block.address >= gmu_blocks[i].address &&
++			    (uint64_t)block.address + block.value <= gmu_blocks[i].address + gmu_blocks[i].size);
++		}
++		if (made) {
++			continue;
++		}
+ 		if (gmu_block_count == sizeof(gmu_blocks) / sizeof(gmu_blocks[0]) || (block.address & 4095) ||
+ 		    block.value > 0x100000 || !block_new(&gmu_space, &gmu_blocks[gmu_block_count++], block.address, block.value,
+ 		    PTE_GMU)) {
+@@ -1859,10 +1934,14 @@ step_gmu_firmware(void)
+ #define GMU_RSCC_CONTROL_REQ    GMU_WORD(0x9307)
+ #define GMU_AO_AHB_FENCE_CTRL   GMU_WORD(0x9310)
+ #define GMU_AHB_FENCE_RANGE_0   GMU_WORD(0x9311)
+-#define GMU_CHIP                (gpu_profile ? adreno642_gmu_chip_id(gpu_profile->chip_id) : 0x06035000)
++#define GMU_CHIP                (A640 ? 0x06040100u /* a6xx_gmu_fw_start: minor and patch packed */ : \
++                                 gpu_profile ? adreno642_gmu_chip_id(gpu_profile->chip_id) : 0x06035000)
++#define GMU_STARTED_OLD         0xbabeface      /* the A640's firmware (core 0x20010004 and before) */
+ #define GMU_STARTED_MASK        0x1ff           /* of fw_init_result, for firmware newer than core 0x20010004 */
+ #define GMU_STARTED             0x100
+ #define GMU_FAILED              0xe00
++/* (0xbabeface has the failed bits set: the A640's firmware has not failed when it says that) */
++#define GMU_HAS_FAILED(result)  ((result) != GMU_STARTED_OLD && ((result) & GMU_FAILED) != 0)
+ 
+ /* The table at the head of the HFI page and the three queues after it, as the vendor's driver lays them out. */
+ struct hfi_queue {
+@@ -1878,6 +1957,87 @@ struct hfi_table {
+ 
+ static volatile struct hfi_table *hfi;  /* the uncached view */
+ 
++/*
++ * The A640's sleep and wake programs of the GMU's RPMh channel and of its part of the always-on sequencer
++ * (PDC), which on this SoC are ours to write, not the always-on processor's (Linux's a6xx_gmu_rpmh_init for an
++ * a618/a640; vayu_adreno.c). The PDC's votes go to the rails' RPMh addresses as this phone's command database
++ * has them: gfx.lvl is 0x30050 on the Duo, where Linux's literal 0x30090 is xo.lvl (the earlier SM8150 driver
++ * of this project found that out; NativeAdrenoA6xxGmu.cpp).
++ */
++#define RSCC_PROGRAM_0          (A640 ? 0xa7a506a0u : 0xeaaae5a0u)
++static struct block pdc_seq = { "pdc_seq", 0, 0x10000 }; /* dt: qcom,gmu "kgsl_gmu_pdc_seq": pdc + 0x200000 */
++#define PDC_GPU_ENABLE          (4 * 0x1140)
++#define PDC_GPU_SEQ_START_ADDR  (4 * 0x1148)
++#define PDC_GPU_TCS1_CONTROL    (4 * 0x1572)
++#define PDC_GPU_TCS3_CONTROL    (4 * 0x15d6)
++#define PDC_TCS_ENABLE_BANK     4               /* from a TCS's control register */
++#define PDC_TCS_WAIT_BANK       8
++#define PDC_TCS_CMD0_MSGID      12
++#define PDC_TCS_CMD0_ADDR       16
++#define PDC_TCS_CMD0_DATA       20
++#define PDC_CMD_OFFSET          16
++#define RSCC_PDC_SEQ_START_ADDR (4 * 0x008)
++#define RSCC_PDC_MATCH_VALUE_LO (4 * 0x009)
++#define RSCC_PDC_MATCH_VALUE_HI (4 * 0x00a)
++#define RSCC_HIDDEN_TCS_CMD0_ADDR (4 * 0x00d)
++#define RSCC_HIDDEN_TCS_CMD0_DATA (4 * 0x00e)
++#define RSCC_OVERRIDE_START_ADDR (4 * 0x100)
++static struct block pdc;
++
++static bool
++a640_rpmh_programs(void)
++{
++	static const uint32_t rscc_program[5] = { 0xa7a506a0, 0xa1e6a6e7, 0xa2e081e1, 0xe9a982e2, 0x0020e8a8 };
++	static const uint32_t pdc_program[5] = { 0xfebea1e1, 0xa5a4a3a2, 0x8382a6e0, 0xbce3e284, 0x002081fc };
++	uint16_t levels[16];
++	unsigned count = 0;
++	uint32_t gfx = rpmh_resource("gfx.lvl", levels, &count), cx = rpmh_resource("cx.lvl", levels, &count),
++	    mx = rpmh_resource("mx.lvl", levels, &count);
++	static const uint32_t tcs[2] = { PDC_GPU_TCS1_CONTROL, PDC_GPU_TCS3_CONTROL };
++	static const uint32_t data[2][3] = { { 1, 0, 0 }, { 2, 3, 3 } };       /* (TCS1 sleep, TCS3 wake: mx, cx, gfx) */
++
++	if (gfx == 0 || cx == 0 || mx == 0) {
++		printf("adreno: %u: RPMh's list lacks gfx.lvl, cx.lvl or mx.lvl\n", step);
++		return false;
++	}
++	announce("give the GMU's RPMh channel the A640's sleep and wake program (rscc)");
++	put(&rscc, "rsc_status0_drv0", RSCC_RSC_STATUS0_DRV0, 1u << 24);
++	put(&rscc, "pdc_slave_id_drv0", RSCC_PDC_SLAVE_ID_DRV0, 1);
++	for (unsigned i = 0; i < 3; i++) {
++		put(&rscc, "hidden_tcs_cmd_data", RSCC_HIDDEN_TCS_CMD0_DATA + 8 * i, i == 2 ? 0x80000000 : 0);
++		put(&rscc, "hidden_tcs_cmd_addr", RSCC_HIDDEN_TCS_CMD0_ADDR + 8 * i, 0);
++	}
++	put(&rscc, "override_start_addr", RSCC_OVERRIDE_START_ADDR, 0);
++	put(&rscc, "pdc_seq_start_addr", RSCC_PDC_SEQ_START_ADDR, 0x4520);
++	put(&rscc, "pdc_match_value_lo", RSCC_PDC_MATCH_VALUE_LO, 0x4510);
++	put(&rscc, "pdc_match_value_hi", RSCC_PDC_MATCH_VALUE_HI, 0x4514);
++	for (unsigned i = 0; i < 5; i++) {
++		put(&rscc, "seq_mem_drv0", RSCC_SEQ_MEM_0_DRV0 + 4 * i, rscc_program[i]);
++	}
++
++	announce("give the GPU's part of the always-on sequencer the A640's program (pdc, pdc_seq: parts of the SoC "
++	    "not touched before)");
++	printf("adreno: %u: votes go to mx.lvl %#x, cx.lvl %#x, gfx.lvl %#x\n", step, mx, cx, gfx);
++	for (unsigned i = 0; i < 5; i++) {
++		put(&pdc_seq, "gpu_seq_mem", 4 * i, pdc_program[i]);
++	}
++	for (unsigned t = 0; t < 2; t++) {
++		const uint32_t address[3] = { mx, cx, gfx };
++
++		put(&pdc, "tcs_control", tcs[t], 0);
++		put(&pdc, "tcs_enable_bank", tcs[t] + PDC_TCS_ENABLE_BANK, 7);
++		put(&pdc, "tcs_wait_bank", tcs[t] + PDC_TCS_WAIT_BANK, 0);
++		for (unsigned c = 0; c < 3; c++) {
++			put(&pdc, "tcs_cmd_msgid", tcs[t] + PDC_TCS_CMD0_MSGID + PDC_CMD_OFFSET * c, 0x10108);
++			put(&pdc, "tcs_cmd_addr", tcs[t] + PDC_TCS_CMD0_ADDR + PDC_CMD_OFFSET * c, address[c]);
++			put(&pdc, "tcs_cmd_data", tcs[t] + PDC_TCS_CMD0_DATA + PDC_CMD_OFFSET * c, data[t][c]);
++		}
++	}
++	put(&pdc, "gpu_seq_start_addr", PDC_GPU_SEQ_START_ADDR, 0);
++	put(&pdc, "gpu_enable", PDC_GPU_ENABLE, 0x80000001);
++	return true;
++}
++
+ /*
+  * Everything the vendor's driver writes before it lets the processor go (a6xx_gmu_register_config,
+  * a6xx_gmu_power_config), in its order; then out of reset (a6xx_gmu_device_start).
+@@ -1905,6 +2065,13 @@ step_gmu_start(void)
+ 		hfi->queue[i].type = i | (uint32_t)priority[i] << 8;
+ 		hfi->queue[i].words = HFI_QUEUE_WORDS;
+ 		hfi->queue[i].status = 1;
++		if (A640) {
++			/* rx and tx watermark, rx request: the A640's firmware sends no first answer without them (vayu) */
++			hfi->queue[i].unused[1] = hfi->queue[i].unused[2] = hfi->queue[i].unused[3] = 1;
++		}
++	}
++	if (A640 && !a640_rpmh_programs()) {     /* (before the start, as Linux's a6xx_gmu_fw_start has it) */
++		return false;
+ 	}
+ 
+ 	announce("tell the GMU where things are, by its registers: the message table, the log, which GPU this is; its "
+@@ -1930,14 +2097,17 @@ step_gmu_start(void)
+ 		get(&rscc, "seq_busy_drv0", RSCC_SEQ_BUSY_DRV0);
+ 	}
+ 	rsc_awake = true;
+-	put(&gmu, "cx_falnext_intf", GMU_CX_FALNEXT_INTF, 1);
+-	put(&gmu, "cx_fal_intf", GMU_CX_FAL_INTF, 1);
++	if (!A640) {                    /* (a650 family and later) */
++		put(&gmu, "cx_falnext_intf", GMU_CX_FALNEXT_INTF, 1);
++		put(&gmu, "cx_fal_intf", GMU_CX_FAL_INTF, 1);
++	}
+ 	put(&gmu, "general_7", GMU_GENERAL_7, 1);
+ 	put(&gmu, "cm3_fw_init_result", GMU_CM3_FW_INIT_RESULT, 0);
+ 	put(&gmu, "cm3_boot_config", GMU_CM3_BOOT_CONFIG, 2);
+ 	put(&gmu, "hfi_qtbl_addr", GMU_HFI_QTBL_ADDR, GMU_HFI_ADDRESS);
+ 	put(&gmu, "hfi_qtbl_info", GMU_HFI_QTBL_INFO, 1);
+-	put(&gmu, "ahb_fence_range_0", GMU_AHB_FENCE_RANGE_0, 1u << 31 | (0xa << 2) << 18 | 0x8a0);
++	put(&gmu, "ahb_fence_range_0", GMU_AHB_FENCE_RANGE_0, A640 ? 1u << 31 | 0xa << 18 | 0xa0 /* Linux's */ :
++	    1u << 31 | (0xa << 2) << 18 | 0x8a0);
+ 	put(&gmu, "cm3_cfg", GMU_CM3_CFG, 0x4052);
+ 	put(&gbif, "halt", GBIF_HALT, 0);
+ 	put(&gmu, "pwr_col_cp_resp", GMU_PWR_COL_CP_RESP, 0);
+@@ -1952,7 +2122,8 @@ step_gmu_start(void)
+ 
+ 	gmu_runs = true;
+ 	put(&gmu, "cm3_sysreset", GMU_CM3_SYSRESET, 0);
+-	for (int i = 0; i < 5000 && (result & GMU_STARTED_MASK) != GMU_STARTED && !(result & GMU_FAILED); i++) {
++	for (int i = 0; i < 5000 && (result & GMU_STARTED_MASK) != GMU_STARTED && result != GMU_STARTED_OLD &&
++	    !(result & GMU_FAILED); i++) {
+ 		sleep_us(100);
+ 		result = rd(gmu.base + GMU_CM3_FW_INIT_RESULT);
+ 	}
+@@ -1960,7 +2131,7 @@ step_gmu_start(void)
+ 	get(&gmu, "gmu2host_intr_info", GMU_GMU2HOST_INTR_INFO);
+ 	get(&gmu, "ao_host_interrupt_status", GMU_AO_HOST_INTERRUPT_STATUS);
+ 	get(&gmu, "hfi_ctrl_status", GMU_HFI_CTRL_STATUS);
+-	if (space_faulted(&gmu_space) || (result & GMU_STARTED_MASK) != GMU_STARTED) {
++	if (space_faulted(&gmu_space) || ((result & GMU_STARTED_MASK) != GMU_STARTED && !(A640 && result == GMU_STARTED_OLD))) {
+ 		printf("adreno: %u: the GMU's firmware does not come up\n", step);
+ 		gmu_post_mortem();
+ 		return false;
+@@ -1979,14 +2150,6 @@ step_gmu_start(void)
+  * firmware has started and before the message queues are).
+  */
+ static struct block pdc = { "pdc", 0, 0x10000 };        /* soc: adreno { } pdc (dt: qcom,gmu "kgsl_gmu_pdc_cfg") */
+-#define PDC_GPU_ENABLE          (4 * 0x1140)
+-#define PDC_GPU_SEQ_START_ADDR  (4 * 0x1148)
+-#define RSCC_PDC_SEQ_START_ADDR (4 * 0x008)
+-#define RSCC_PDC_MATCH_VALUE_LO (4 * 0x009)
+-#define RSCC_PDC_MATCH_VALUE_HI (4 * 0x00a)
+-#define RSCC_HIDDEN_TCS_CMD0_ADDR (4 * 0x00d)
+-#define RSCC_HIDDEN_TCS_CMD0_DATA (4 * 0x00e)
+-#define RSCC_OVERRIDE_START_ADDR (4 * 0x100)
+ 
+ static bool
+ step_gmu_queues(void)
+@@ -1996,6 +2159,9 @@ step_gmu_queues(void)
+ 	if (!cx_ready() || !gmu_runs) {
+ 		return false;
+ 	}
++	if (A640) {
++		goto programmed;        /* (step 15 gave the A640's RSCC and PDC their programs, before the firmware's start) */
++	}
+ 	announce("enable the GPU's part of the always-on sequencer (pdc: a part of the SoC not "
+ 	    "touched before)");
+ 	get(&pdc, "gpu_enable", PDC_GPU_ENABLE);
+@@ -2222,7 +2388,7 @@ hfi_send(const char *what, uint32_t id, uint32_t *message, uint32_t words)
+ 			wr(gmu.base + GMU_GMU2HOST_INTR_CLR, 1);
+ 			answered = hfi_receive(1, number, &verdict);
+ 		}
+-		if (rd(gmu.base + GMU_CM3_FW_INIT_RESULT) & GMU_FAILED) {
++		if (GMU_HAS_FAILED(rd(gmu.base + GMU_CM3_FW_INIT_RESULT))) {
+ 			break;
+ 		}
+ 	}
+@@ -2325,6 +2491,36 @@ step_core_power(void)
+ 	printf("adreno: %u: votes: 3D core %#x %#x %#x %#x, GMU %#x %#x\n", step, perf.gpu[0].vote, perf.gpu[1].vote,
+ 	    perf.gpu[2].vote, perf.gpu[3].vote, perf.gmu[0].vote, perf.gmu[1].vote);
+ 
++	if (A640) {
++		/*
++		 * Linux's a640_build_bw_table (a6xx_hfi.c), its addresses by name from this phone's command database
++		 * rather than Linux's literals (which on the Duo are not all where they are on Linux's SM8150: gfx.lvl
++		 * is 0x30050, not 0x30090): memory SH0, MC0, ACV; the configuration bus the GPU's path SH2, SN15, SN3
++		 * (NativeAdrenoA6xxPower.cpp, the earlier driver on this phone). One level, "off".
++		 */
++		static const char *const names[6] = { "MC0", "SH0", "ACV", "SH2", "SN15", "SN3" };   /* (Linux's order) */
++		static const uint32_t cnoc[2][3] = { { 0x40000000, 0, 0x40000000 }, { 0x60000001, 0x20000001, 0x60000001 } };
++
++		bw.levels = 1;
++		bw.ddr_commands = bw.cnoc_commands = 3;
++		bw.ddr_wait = bw.cnoc_wait = 1;
++		for (unsigned i = 0; i < 3; i++) {
++			bw.ddr_address[i] = rpmh_resource(names[i], NULL, NULL);
++			bw.ddr_data[0][i] = 0x40000000;
++			bw.cnoc_address[i] = rpmh_resource(names[3 + i], NULL, NULL);
++			bw.cnoc_data[0][i] = cnoc[0][i];
++			bw.cnoc_data[1][i] = cnoc[1][i];
++			if (bw.ddr_address[i] == 0 || bw.cnoc_address[i] == 0) {
++				printf("adreno: %u: RPMh has no %s or %s\n", step, names[i], names[3 + i]);
++				return false;
++			}
++		}
++		printf("adreno: %u: RPMh's bus resources: MC0 %#x, SH0 %#x, ACV %#x; SH2 %#x, SN15 %#x, SN3 %#x (Linux's "
++		    "a640 table: 0x50000 0x5003c 0x5000c; 0x50034 0x5007c 0x5004c)\n", step, bw.ddr_address[0],
++		    bw.ddr_address[1], bw.ddr_address[2], bw.cnoc_address[0], bw.cnoc_address[1], bw.cnoc_address[2]);
++		vote[3] = 0;            /* the bus index Linux sends for an a640 (a6xx_gmu_set_freq), not 0xff */
++		goto tables_made;
++	}
+ 	bw.levels = 1;
+ 	bw.ddr_commands = 3;
+ 	bw.ddr_wait = 7;
+@@ -2343,6 +2539,7 @@ step_core_power(void)
+ 		return false;
+ 	}
+ 
++tables_made:
+ 	if (PE_parse_boot_argn("adreno_speed", &speed, sizeof(speed)) && speed >= 1 && speed < perf.gpu_levels) {
+ 		vote[2] = speed;
+ 	}
+@@ -2353,6 +2550,7 @@ step_core_power(void)
+ 	if (!hfi_send("the table of speeds", HFI_PERF_TABLE, &perf.header, sizeof(perf) / 4) ||
+ 	    !hfi_send("the table of bus votes", HFI_BW_TABLE, &bw.header, sizeof(bw) / 4) ||
+ 	    !hfi_send("\"start the core firmware\"", HFI_CORE_FW_START, core_start, 2) ||
++	    (A640 && !hfi_send("\"start\"", HFI_START, start, 1)) ||   /* (Linux's a6xx_hfi_start: before the vote) */
+ 	    !hfi_send("the speed wanted", HFI_GX_BW_PERF_VOTE, vote, 4)) {
+ 		return false;
+ 	}
+@@ -2376,7 +2574,7 @@ step_core_power(void)
+ 		space_faulted(&gmu_space);
+ 		return false;
+ 	}
+-	if (!hfi_send("\"start\"", HFI_START, start, 1)) {
++	if (!A640 && !hfi_send("\"start\"", HFI_START, start, 1)) {
+ 		return false;
+ 	}
+ 	printf("adreno: %u: measured: the 3D core's clock runs at %u Hz (%u MHz was asked for), the GMU's in it at %u Hz\n", step,
+@@ -2438,6 +2636,8 @@ step_core_power(void)
+ #define CP_LPAC_PROG_FIFO_SIZE  GPU_WORD(0x0b34)
+ #define UCHE_WRITE_RANGE_MAX    GPU_WORD(0x0e05)
+ #define UCHE_WRITE_THRU_BASE    GPU_WORD(0x0e07)
++#define UCHE_GMEM_RANGE_MIN     GPU_WORD(0x0e0b)
++#define UCHE_GMEM_RANGE_MAX     GPU_WORD(0x0e0d)
+ #define UCHE_TRAP_BASE          GPU_WORD(0x0e09)
+ #define UCHE_CACHE_WAYS         GPU_WORD(0x0e17)
+ #define UCHE_FILTER_CNTL        GPU_WORD(0x0e18)
+@@ -2565,7 +2765,7 @@ step_core_space(void)
+ {
+ 	const uint8_t *microcode;
+ 	uint64_t size = 0;
+-	uint32_t stream1 = 1, private = 0;
++	uint32_t stream1 = A640 ? 0 : 1, private = 0;  /* (the A640's stream 1: in stream 0's entry) */
+ 	uint64_t kernels;
+ 
+ 	if (!cx_ready() || !core_is_on) {
+@@ -2583,7 +2783,7 @@ step_core_space(void)
+ 		printf("adreno: gpu_private=1: the ring and the fences are the core's privileged accesses' alone\n");
+ 	}
+ 	announce("make the 3D core's memory: its ring, its microcode (fw/a660_sqe.fw), a page to try writing to");
+-	microcode = image_file(gpu_profile ? gpu_profile->firmware_directory : "fw", "a660_sqe.fw", &size);
++	microcode = image_file(gpu_profile ? gpu_profile->firmware_directory : "fw", FW_SQE, &size);
+ 	if (microcode == NULL || size < 8 || size > 0x40000 ||
+ 	    !block_new(&core_space, &core_ring, CORE_RING_ADDRESS, CORE_RING_SIZE, kernels) ||
+ 	    !block_new(&core_space, &core_sqe, CORE_SQE_ADDRESS, (uint32_t)size - 4, PTE_CORE | PTE_READ_ONLY) ||
+@@ -2639,7 +2839,8 @@ step_core_space(void)
+  * (Step 21 is what tells whether the 3D core gets out of secure mode with it.) There was a
+  * boot-arg adreno_zap=0 for the second and later runs of a started phone; nothing reads it now.
+  */
+-#define ZAP_MEMORY              0x8b71a000ull
++/* ponytail: the Duo's pil_gpu_region for the A640; a board property once a second A640 board comes (vayu's: 0x98f15000) */
++#define ZAP_MEMORY              (A640 ? 0x98715000ull : 0x8b71a000ull)
+ #define ZAP_MEMORY_SIZE         0x2000u
+ 
+ /* TrustZone is to give the zap shader up, and its memory with it. */
+@@ -2665,7 +2866,7 @@ step_zap_load(void)
+ 	announce("ask TrustZone to give up a zap shader that a kernel before this one may have left");
+ 	printf("adreno: %u: %s\n", step, zap_unload() ? "TrustZone has given up what it had (it says so with none, too)" :
+ 	    "TRUSTZONE DOES NOT GIVE IT UP: the next answers tell whether it keeps one");
+-	segment = image_file(gpu_profile ? gpu_profile->firmware_directory : "fw", "a660_zap.b02", &size);
++	segment = image_file(gpu_profile ? gpu_profile->firmware_directory : "fw", FW_ZAP_B02, &size);
+ 	if (segment == NULL || size == 0 || size > 0x1000) {
+ 		return false;
+ 	}
+@@ -2760,7 +2961,7 @@ core_protect(void)
+ 	uint32_t protect = 1;
+ 
+ 	PE_parse_boot_argn("adreno_protect", &protect, sizeof(protect));
+-	if (!protect) {
++	if (!protect || A640) {         /* ponytail: the A640's table (Linux's a630_protect) is not here yet: unprotected */
+ 		return;
+ 	}
+ 	put(&gpu, "cp_protect_cntl", CP_PROTECT_CNTL, 1u << 3 | 1u << 1 | 1u << 0);     /* infinite last span, fault, on */
+@@ -2798,11 +2999,17 @@ step_core_start(void)
+ 	put64(&gpu, "uche_write_range_max", UCHE_WRITE_RANGE_MAX, 0x0001ffffffffffc0ull);
+ 	put64(&gpu, "uche_trap_base", UCHE_TRAP_BASE, 0x0001fffffffff000ull);
+ 	put64(&gpu, "uche_write_thru_base", UCHE_WRITE_THRU_BASE, 0x0001fffffffff000ull);
++	if (A640) {                             /* (Linux's hw_init: not the a650 family) GMEM at 1 MB */
++		put64(&gpu, "uche_gmem_range_min", UCHE_GMEM_RANGE_MIN, 0x100000);
++		put64(&gpu, "uche_gmem_range_max", UCHE_GMEM_RANGE_MAX, 0x100000 + gpu_profile->gmem_bytes - 1);
++	}
+ 	put(&gpu, "uche_filter_cntl", UCHE_FILTER_CNTL, 0x804);
+ 	put(&gpu, "uche_cache_ways", UCHE_CACHE_WAYS, 0x4);
+ 	put(&gpu, "cp_roq_thresholds_2", CP_ROQ_THRESHOLDS_2, 0x02000140);
+ 	put(&gpu, "cp_roq_thresholds_1", CP_ROQ_THRESHOLDS_1, 0x8040362c);
+-	put(&gpu, "cp_lpac_prog_fifo_size", CP_LPAC_PROG_FIFO_SIZE, 0x20);
++	if (!A640) {                            /* (the A640 has no second command processor) */
++		put(&gpu, "cp_lpac_prog_fifo_size", CP_LPAC_PROG_FIFO_SIZE, 0x20);
++	}
+ 	put(&gpu, "cp_mem_pool_size", CP_MEM_POOL_SIZE, 128);
+ 	put(&gpu, "pc_dbg_eco_cntl", PC_DBG_ECO_CNTL, (gpu_profile ? gpu_profile->primitive_fifo : 0x00200000) | 0x200);
+ 	put(&gpu, "cp_ahb_cntl", CP_AHB_CNTL, 1);
+@@ -2811,11 +3018,21 @@ step_core_start(void)
+ 	 * a6xx_calc_ubwc_config, a6xx_set_ubwc_config for this GPU: highest bank bit 14, and the
+ 	 * rest as below); Mesa is told the same (hakios_gpu_parameter()).
+ 	 */
+-	put(&gpu, "rb_nc_mode_cntl", GPU_WORD(0x8e08), 1u << 11 | 1u << 4 | 1u << 1);
+-	put(&gpu, "tpl1_nc_mode_cntl", GPU_WORD(0xb604), 1u << 1);
+-	put(&gpu, "sp_nc_mode_cntl", GPU_WORD(0xae02), 2u << 4 | 1u << 1);
+-	put(&gpu, "uche_mode_cntl", GPU_WORD(0x0e01), 1u << 21);
+-	put(&gpu, "rbbm_nc_mode_cntl", GPU_WORD(0x0534), 1);
++	if (A640) {
++		/* a6xx_set_ubwc_config for the SM8150 (UBWC 3.0, swizzle levels 2 and 3, amsbc), the board's highest bank bit */
++		uint32_t hbb = gpu_profile->highest_bank_bit - 13;
++
++		put(&gpu, "rb_nc_mode_cntl", GPU_WORD(0x8e08), (hbb >> 2) << 10 | 1u << 4 | (hbb & 3) << 1);
++		put(&gpu, "tpl1_nc_mode_cntl", GPU_WORD(0xb604), (hbb >> 2) << 4 | (hbb & 3) << 1);
++		put(&gpu, "sp_nc_mode_cntl", GPU_WORD(0xae02), (hbb >> 2) << 10 | (hbb & 3) << 1);
++		put(&gpu, "uche_mode_cntl", GPU_WORD(0x0e01), (hbb & 3) << 21);
++	} else {
++		put(&gpu, "rb_nc_mode_cntl", GPU_WORD(0x8e08), 1u << 11 | 1u << 4 | 1u << 1);
++		put(&gpu, "tpl1_nc_mode_cntl", GPU_WORD(0xb604), 1u << 1);
++		put(&gpu, "sp_nc_mode_cntl", GPU_WORD(0xae02), 2u << 4 | 1u << 1);
++		put(&gpu, "uche_mode_cntl", GPU_WORD(0x0e01), 1u << 21);
++		put(&gpu, "rbbm_nc_mode_cntl", GPU_WORD(0x0534), 1);
++	}
+ 	put(&gpu, "rbbm_perfctr_cntl", RBBM_PERFCTR_CNTL, 1);
+ 	put(&gpu, "rbbm_interface_hang_int_cntl", RBBM_INTERFACE_HANG_INT_CNTL, 1u << 30 | (gpu_profile ? gpu_profile->hang_cycles : 0x1fffff));
+ 	put(&gpu, "uche_client_pf", UCHE_CLIENT_PF, 1u << 7 | 1);
+@@ -2824,10 +3041,12 @@ step_core_start(void)
+ 		put(&gpu, "uche_cmdq_config", GPU_WORD(0x0e3c), gpu_profile->uche_cmdq_config);
+ 	}
+ 	core_protect();
+-	put(&gpu, "cp_chicken_dbg", CP_CHICKEN_DBG, 1);
+-	put(&gpu, "rbbm_gbif_client_qos_cntl", RBBM_GBIF_CLIENT_QOS_CNTL, 0);
+-	put(&gpu, "cp_apriv_cntl", CP_APRIV_CNTL, 1u << 6 | 1u << 5 | 1u << 3 | 1u << 2 | 1u << 1);
+-	put(&gpu, "rb_dbg_eco_cntl", RB_DBG_ECO_CNTL, 0x04100000);     /* Mesa's value for this GPU */
++	if (!A640) {                            /* (Linux: the a660 family's alone; the A640 has no hardware APRIV) */
++		put(&gpu, "cp_chicken_dbg", CP_CHICKEN_DBG, 1);
++		put(&gpu, "rbbm_gbif_client_qos_cntl", RBBM_GBIF_CLIENT_QOS_CNTL, 0);
++		put(&gpu, "cp_apriv_cntl", CP_APRIV_CNTL, 1u << 6 | 1u << 5 | 1u << 3 | 1u << 2 | 1u << 1);
++		put(&gpu, "rb_dbg_eco_cntl", RB_DBG_ECO_CNTL, 0x04100000);     /* Mesa's value for this GPU */
++	}
+ 	/*
+ 	 * adreno_blind=1: the command processor is started with its microcode at an address where
+ 	 * nothing is. All it can do then is ask the SMMU for it, and the SMMU's record of the refusal
+@@ -2982,7 +3201,8 @@ step_frame(void)
+ 	}
+ 	ring_command(CP_SET_MARKER, 1);
+ 	ring(12);                               /* "2D blits follow" */
+-	ring_register(RB_CCU_CNTL, 0x10000004); /* Mesa's for this GPU when it draws straight into memory */
++	/* Mesa's when it draws straight into memory: the colour cache past the CCUs' depth (2 on the A640, no concurrent resolve) */
++	ring_register(RB_CCU_CNTL, A640 ? 0x10000000 : 0x10000004);
+ 	ring_fill(0, 800, 255, 128, 0);         /* orange */
+ 	ring_fill(800, 1600, 255, 255, 255);
+ 	ring_fill(1600, TARGET_HEIGHT, 0, 128, 255);
+@@ -3064,8 +3284,12 @@ gpucc_running(uint32_t cbcr)
+ static bool
+ ahb_running(void)
+ {
+-	uint32_t hz = measure_quietly(GPUCC_DEBUG_AHB);
++	uint32_t hz;
+ 
++	if (A640) {
++		return gpucc_running(GPUCC_CX_GMU_CBCR);        /* (no frequency counter for the SM8150 here) */
++	}
++	hz = measure_quietly(GPUCC_DEBUG_AHB);
+ 	return hz != MEASURE_FAILED && hz >= 1000000;
+ }
+ 
+@@ -3077,7 +3301,7 @@ stale_stop(void)
+ 	 * or failed in it, leaves CX on with them off -- and a register of a block whose clock is off hangs the bus. Then CX
+ 	 * alone is switched off: a GMU without its clock does not run anyway.)
+ 	 */
+-	if (!gpucc_running(GPUCC_CX_GMU_CBCR) || !gpucc_running(GPUCC_HUB_AON_CBCR) || !ahb_running()) {
++	if (!gpucc_running(GPUCC_CX_GMU_CBCR) || (!A640 && !gpucc_running(GPUCC_HUB_AON_CBCR)) || !ahb_running()) {
+ 		printf("adreno: %u: the GMU's clocks are off: the GMU, the RSCC and the SMMU are not touched, CX alone switched off\n",
+ 		    step);
+ 		put(&gpucc, "cx_gdscr", GPUCC_CX_GDSCR, rd(gpucc.base + GPUCC_CX_GDSCR) | GDSC_SW_COLLAPSE);
+@@ -3091,7 +3315,7 @@ stale_stop(void)
+ 	need(&rscc);
+ 	put(&gmu, "cm3_sysreset", GMU_CM3_SYSRESET, 1);
+ 	gx_off();
+-	if (rd(rscc.base + RSCC_SEQ_MEM_0_DRV0) == 0xeaaae5a0 && !(rd(rscc.base + RSCC_RSC_STATUS0_DRV0) & RSCC_ASLEEP)) {
++	if (rd(rscc.base + RSCC_SEQ_MEM_0_DRV0) == RSCC_PROGRAM_0 && !(rd(rscc.base + RSCC_RSC_STATUS0_DRV0) & RSCC_ASLEEP)) {
+ 		put(&gmu, "rscc_control_req", GMU_RSCC_CONTROL_REQ, 1);
+ 		wait_for(&rscc, RSCC_RSC_STATUS0_DRV0, RSCC_ASLEEP, RSCC_ASLEEP, 100);
+ 		get(&rscc, "rsc_status0_drv0", RSCC_RSC_STATUS0_DRV0);
+@@ -3198,7 +3422,7 @@ gpu_block_stop(void)
+ 		zap_is_loaded = false;
+ 	}
+ 	/* vendor's a6xx_rscc_sleep_sequence: the GMU's votes in RPMh are dropped, by the always-on sequencer */
+-	if (rsc_awake && rd(rscc.base + RSCC_SEQ_MEM_0_DRV0) == 0xeaaae5a0) {
++	if (rsc_awake && rd(rscc.base + RSCC_SEQ_MEM_0_DRV0) == RSCC_PROGRAM_0) {
+ 		put(&gmu, "rscc_control_req", GMU_RSCC_CONTROL_REQ, 1);
+ 		if (!wait_for(&rscc, RSCC_RSC_STATUS0_DRV0, RSCC_ASLEEP, RSCC_ASLEEP, 100)) {
+ 			printf("adreno: %u: the GMU's RPMh channel does not go to sleep\n", step);
+@@ -4509,7 +4733,7 @@ hakios_display_scan(uint32_t *frame, uint32_t *line)
+ static bool
+ start_by_itself(void)
+ {
+-	static const char *const files[] = { "a660_gmu.bin", "a660_sqe.fw", "a660_zap.mdt", "a660_zap.b02" };
++	const char *const files[] = { FW_GMU, FW_SQE, FW_ZAP_MDT, FW_ZAP_B02 };
+ 	/* where the steps read it from: the profile's firmware directory (gpu { } firmware) */
+ 	const char *directory = gpu_profile ? gpu_profile->firmware_directory : "fw";
+ 	const char *missing = NULL;
+@@ -4564,7 +4788,9 @@ blocks_of_board(void)
+ 	cx_misc.phys = board->adreno.cx_misc;
+ 	rscc.phys = board->adreno.rscc;
+ 	smmu.phys = board->adreno.smmu;
++	smmu.size = A640 ? 0x10000 : smmu.size;         /* (the SM8150's kgsl-smmu: reg 0x2ca0000 0x10000) */
+ 	pdc.phys = board->adreno.pdc;
++	pdc_seq.phys = board->adreno.pdc + 0x200000;    /* ponytail: the SM8150's kgsl_gmu_pdc_seq; only the A640 writes it */
+ 	tsens.phys = board->adreno.tsens;
+ 	return true;
+ }
+diff --git a/drivers/board/adreno_profile.h b/drivers/board/adreno_profile.h
+index 433b398f..538252f2 100644
+--- a/drivers/board/adreno_profile.h
++++ b/drivers/board/adreno_profile.h
+@@ -19,6 +19,7 @@ struct adreno_board_profile {
+ 	uint32_t speed_fuse, gaming_fuse, highest_bank_bit;
+ 	uint32_t gcc_debug_gpucc;
+ 	bool zap_must_authenticate;             /* stop when TrustZone does not confirm the zap shader */
++	bool a640;                              /* an Adreno 640 (chip 6.4, SM8150): the A660's steps with its own values */
+ 	uint32_t speed_count, default_speed;    /* speeds[0] is "off": the board's speeds follow from 1 */
+ 	struct adreno_speed speeds[6];
+ };
+@@ -60,6 +61,7 @@ adreno_profile_for_board(void)
+ 	p->highest_bank_bit = board->gpu.highest_bank_bit;
+ 	p->gcc_debug_gpucc = board->gpu.gcc_debug_gpucc;
+ 	p->zap_must_authenticate = board->gpu.zap_must_authenticate != 0;
++	p->a640 = (board->gpu.chip_id >> 16) == 0x0604;
+ 	p->speed_count = board->gpu.speed_count + 1u;
+ 	p->default_speed = board->gpu.default_speed;
+ 	p->speeds[0] = (struct adreno_speed){ 0, 0 };

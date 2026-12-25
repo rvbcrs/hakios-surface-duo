@@ -1,0 +1,55 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: rvbcrs <11782065+rvbcrs@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 20:53:26 +0100
+Subject: [PATCH 19/48] drivers/board/spihid: touch_flip bit 2 swaps across and
+ down
+
+For a picture turned a quarter against the panels: on the Surface Duo with the
+iPhone Duo's display, QuartzCore turns the picture by fbrotation=90 while
+backboardd turns touches by the display's own turn, a quarter away. touch_flip=6
+(swap, then mirror down) matched the picture on the phone.
+---
+ Documentation/boot-args.md | 2 +-
+ drivers/board/spihid.c     | 9 ++++++++-
+ 2 files changed, 9 insertions(+), 2 deletions(-)
+
+diff --git a/Documentation/boot-args.md b/Documentation/boot-args.md
+index 3705a02c..add1a67a 100644
+--- a/Documentation/boot-args.md
++++ b/Documentation/boot-args.md
+@@ -127,7 +127,7 @@ beside the code, so the file named in each heading has the full explanation.
+ | Argument | What the source says |
+ | --- | --- |
+ | `spihid_trace` | spihid_trace=1: the first 40 touches' positions as the controller gives them, in the log. |
+-| `touch_flip` | touch_flip=N: bit 0 mirrors the touches left to right, bit 1 top to bottom (as the other touch drivers). |
++| `touch_flip` | touch_flip=N: bit 0 mirrors the touches left to right, bit 1 top to bottom (as the other touch drivers); bit 2 first swaps across and down, for a picture turned a quarter against the panels (6: a quarter turn). |
+ | `touch_span` | touch_span=1: the two panels are one screen showing one picture across both (not a mirror). |
+ | `touch_span_from` | the right panel's; the picture is from touch_span_from=N to touch_span_to=N of that (by default all of it), and a panel's whole height. |
+ | `touch_span_gap` | panel's range (0 to 32767), then the hinge between them, touch_span_gap=N units of a panel's range wide, then the right panel's; the picture is from touch_span_from=N to touch_span_to=N of that (by default all of it), and a panel's whole height. |
+diff --git a/drivers/board/spihid.c b/drivers/board/spihid.c
+index 28e6aeb7..ace9be51 100644
+--- a/drivers/board/spihid.c
++++ b/drivers/board/spihid.c
+@@ -340,6 +340,12 @@ spihid_report(const struct spihid_touch *touch)
+ 		x = spihid_scale(touch->x, first_x, panel_x);
+ 		y = spihid_scale(touch->y, first_y, panel_y);
+ 	}
++	if (flip & 4) {
++		uint32_t was_x = x;
++
++		x = y;
++		y = was_x;
++	}
+ 	if (flip & 1) { x = 65535 - x; }
+ 	if (flip & 2) { y = 65535 - y; }
+ 	if (trace && seen.touches < 40) {
+@@ -654,7 +660,8 @@ hakios_spihid_init(void)
+ 		first_y = WIRED->min_y;
+ 	}
+ 	/*
+-	 * touch_flip=N: bit 0 mirrors the touches left to right, bit 1 top to bottom (as the other touch drivers).
++	 * touch_flip=N: bit 0 mirrors the touches left to right, bit 1 top to bottom (as the other touch drivers); bit 2
++	 * first swaps across and down, for a picture turned a quarter against the panels (6: a quarter turn).
+ 	 * spihid_trace=1: the first 40 touches' positions as the controller gives them, in the log.
+ 	 */
+ 	PE_parse_boot_argn("touch_flip", &flip, sizeof(flip));

@@ -1,0 +1,193 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: rvbcrs <11782065+rvbcrs@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 00:11:46 +0100
+Subject: [PATCH 12/48] drivers/board: reboot_to=bootloader, ABL's fastboot at
+ the next start without keys
+
+Qualcomm's ABL starts its fastboot when the reason FASTBOOT_MODE (2) is in the
+PMIC's power-on block: SOFT_RB_SPARE (0x8f), bits 7:1 on a generation-2 block
+(PM8998, PM8150), where Linux writes it for 'reboot bootloader'. OpenDuet's
+UEFI maps ABL's platform-specific reset to a plain one, which on a phone without
+Android ends in its recovery. Boot-arg reboot_to=bootloader writes that one
+register (after the block says type 1, subtype 4, on a channel this system
+owns), reads it back and says so in the log; the loader's stop and reboot then
+start ABL's fastboot (Surface Duo, 2026-12-19).
+---
+ drivers/board/drivers.c         |  2 +
+ drivers/board/reboot_reason.c   | 98 +++++++++++++++++++++++++++++++++
+ kernel/patches/0001-build.patch |  9 +--
+ 3 files changed, 105 insertions(+), 4 deletions(-)
+ create mode 100644 drivers/board/reboot_reason.c
+
+diff --git a/drivers/board/drivers.c b/drivers/board/drivers.c
+index 01281323..5a219b5a 100644
+--- a/drivers/board/drivers.c
++++ b/drivers/board/drivers.c
+@@ -33,6 +33,7 @@ extern void hakios_backlight_init(void);        /* bsd/dev/board/backlight.c */
+ extern void hakios_thermal_init(void);          /* bsd/dev/board/thermal.c */
+ extern void hakios_imu_init(void);              /* bsd/dev/board/imu.c */
+ extern void hakios_rtc_init(void);              /* bsd/dev/board/rtc.c */
++extern void hakios_reboot_reason_init(void);    /* bsd/dev/board/reboot_reason.c */
+ 
+ /* The touch screen: the driver of the controller this board has, if it lists one. */
+ static void
+@@ -106,6 +107,7 @@ hakios_drivers_init(void)
+ 	if (CONFIG_QCOM_RTC) {
+ 		hakios_rtc_init();  /* the PMIC's clock, read once for process 1: hw.rtc_seconds (rtc=0: not read) */
+ 	}
++	hakios_reboot_reason_init();   /* boot-arg reboot_to=bootloader: ABL's fastboot at the next start */
+ 	if (CONFIG_BATTERY_FROM_LOADER) {
+ 		hakios_battery_init();  /* boot-arg battery=1: the charger's state, from the loader */
+ 	}
+diff --git a/drivers/board/reboot_reason.c b/drivers/board/reboot_reason.c
+new file mode 100644
+index 00000000..f96a01de
+--- /dev/null
++++ b/drivers/board/reboot_reason.c
+@@ -0,0 +1,98 @@
++/*
++ * boot-arg reboot_to=bootloader: the phone's own fastboot at its next start, without its keys.
++ *
++ * Qualcomm's boot loader (ABL, LinuxLoader.c GetRebootReason) starts its fastboot when the system before it left
++ * the reason FASTBOOT_MODE (2) in the PMIC's power-on block. Linux leaves it there for "reboot bootloader": the
++ * register SOFT_RB_SPARE (0x8f of the block), its bits 7:1, on the power-on block of generation 2 (the PM8998's and
++ * the PM8150's) -- drivers/power/reset/qcom-pon.c, and the vendor's qpnp-power-on.c qpnp_pon_set_restart_reason(),
++ * whose reasons are ABL's (1 recovery, 2 bootloader, 3 alarm ...). The UEFI the loader runs on cannot: its
++ * ResetSystem takes ABL's way, a platform-specific reset with "RESET_PARAM" and the reason, for a plain one
++ * (ArmPsciResetSystemLib), and where Android is gone a plain restart ends in its recovery, with nothing that
++ * answers USB.
++ *
++ * WHAT IS WRITTEN: that one register of that one block, and only after the block has said it is a power-on block
++ * of generation 2, through a channel of the arbiter that is this system's. Bit 0 is kept as it was. The register
++ * is read back, and all of it said in the loader's log. The restart itself is the loader's (stop, reboot): a
++ * restart through PSCI, as Linux makes it after the same write. ABL clears the reason when it has read it.
++ *
++ * Where the block is: the board file's buttons { pon } (slave << 8 | the high byte of its registers); the arbiter
++ * is the SoC file's spmi { }, with its channels for writing.
++ */
++#include <kern/clock.h>
++#include <libkern/libkern.h>
++#include <mach/mach_types.h>
++#include <pexpert/pexpert.h>
++#include <sys/board/input.h>        /* hakios_spmi_lock(): one transfer at a time with the other drivers of PMICs */
++#include <sys/systm.h>
++
++#include "kernel.h"
++#include "board.h"
++#include "log.h"
++
++HAKIOS_DEFINE_SAY(true)
++
++#include "mmio.h"
++#include "spmi.h"
++
++#define PON_REG_TYPE                    0x04    /* and the subtype at 0x05 */
++#define PON_TYPE                        0x01
++#define PON_SUBTYPE_GEN2_PRIMARY        0x04
++#define PON_SOFT_RB_SPARE               0x8f
++#define REASON_BOOTLOADER               2       /* ABL's FASTBOOT_MODE (ShutdownServices.h) */
++
++void
++hakios_reboot_reason_init(void)
++{
++	const struct hakios_board *board = hakios_board();
++	struct hakios_spmi arb = { 0 };
++	char to[16] = "";
++	uint8_t kind[2] = { 0, 0 }, before = 0, after = 0, value;
++	vm_offset_t observer, channel;
++	const char *problem;
++	bool ours = false;
++	uint16_t id;
++	int n;
++
++	if (!PE_parse_boot_arg_str("reboot_to", to, sizeof(to)) || strcmp(to, "bootloader") != 0) {
++		return;
++	}
++	if (board == NULL || board->buttons.pon == 0 || !hakios_spmi_map(&arb)) {
++		say("reboot_to: no power-on block (board file buttons { pon }) or no PMIC arbiter this kernel knows "
++		    "(SoC file spmi { }): nothing written\n");
++		return;
++	}
++	id = board->buttons.pon;
++	n = hakios_spmi_find(&arb, id, &ours);
++	channel = n >= 0 && ours ? hakios_spmi_map_write(&arb, (uint32_t)n) : 0;
++	if (channel == 0) {
++		say("reboot_to: the power-on block (slave %u, registers %#x) has %s: nothing written\n", id >> 8,
++		    (id & 0xff) << 8, n < 0 ? "no channel" : !ours ? "no channel of this system's" : "no channel mapped for writing");
++		return;
++	}
++	observer = hakios_spmi_observer(&arb, (uint32_t)n);
++	value = 0;
++	hakios_spmi_lock();
++	problem = hakios_spmi_read(observer, PON_REG_TYPE, kind, 2);
++	if (problem == NULL) {
++		problem = hakios_spmi_read(observer, PON_SOFT_RB_SPARE, &before, 1);
++	}
++	if (problem == NULL && kind[0] == PON_TYPE && kind[1] == PON_SUBTYPE_GEN2_PRIMARY) {
++		value = (uint8_t)((before & 0x01) | REASON_BOOTLOADER << 1);
++		problem = hakios_spmi_write(channel, PON_SOFT_RB_SPARE, value);
++		if (problem == NULL) {
++			problem = hakios_spmi_read(observer, PON_SOFT_RB_SPARE, &after, 1);
++		}
++	}
++	hakios_spmi_unlock();
++	if (problem != NULL) {
++		say("reboot_to: the power-on block (channel %d): %s\n", n, problem);
++	} else if (value == 0) {
++		say("reboot_to: slave %u, registers %#x are of type %#x, subtype %#x: not a power-on block of generation 2 "
++		    "(%#x, %#x), nothing written\n", id >> 8, (id & 0xff) << 8, kind[0], kind[1], PON_TYPE,
++		    PON_SUBTYPE_GEN2_PRIMARY);
++	} else {
++		say("reboot_to: SOFT_RB_SPARE (%#x, channel %d) was %#x, written %#x, reads %#x: %s\n",
++		    ((id & 0xff) << 8) | PON_SOFT_RB_SPARE, n, before, value, after,
++		    after == value ? "the next start is ABL's fastboot (stop, then reboot)" : "NOT what was written");
++	}
++}
+diff --git a/kernel/patches/0001-build.patch b/kernel/patches/0001-build.patch
+index cad7ea47..db988e22 100644
+--- a/kernel/patches/0001-build.patch
++++ b/kernel/patches/0001-build.patch
+@@ -82,7 +82,7 @@ diff --git a/bsd/conf/Makefile.arm64 b/bsd/conf/Makefile.arm64
+ diff --git a/bsd/conf/files b/bsd/conf/files
+ --- a/bsd/conf/files
+ +++ b/bsd/conf/files
+-@@ -108,6 +108,62 @@ bsd/dev/munge.c 			optional config_requires_u32_munging
++@@ -108,6 +108,63 @@ bsd/dev/munge.c 			optional config_requires_u32_munging
+  bsd/dev/unix_startup.c			standard
+  
+  bsd/dev/monotonic.c         optional config_cpu_counters
+@@ -104,6 +104,7 @@ diff --git a/bsd/conf/files b/bsd/conf/files
+ +bsd/dev/board/cputop.c	standard
+ +bsd/dev/board/buttons.c	standard
+ +bsd/dev/board/rtc.c	standard
+++bsd/dev/board/reboot_reason.c	standard
+ +bsd/dev/board/battery.c	standard
+ +bsd/dev/board/ufs.c	standard
+ +bsd/dev/board/ufshc.c	standard
+@@ -145,7 +146,7 @@ diff --git a/bsd/conf/files b/bsd/conf/files
+  
+  bsd/libkern/crc32.c			standard
+  bsd/libkern/random.c			standard
+-@@ -155,6 +211,19 @@ bsd/miscfs/devfs/devfs_vfsops.c		optional devfs
++@@ -155,6 +212,19 @@ bsd/miscfs/devfs/devfs_vfsops.c		optional devfs
+  bsd/miscfs/mockfs/mockfs_fsnode.c	optional mockfs
+  bsd/miscfs/mockfs/mockfs_vfsops.c	optional mockfs
+  bsd/miscfs/mockfs/mockfs_vnops.c	optional mockfs
+@@ -165,7 +166,7 @@ diff --git a/bsd/conf/files b/bsd/conf/files
+  
+  bsd/miscfs/routefs/routefs_ops.c	optional routefs
+  
+-@@ -380,6 +449,7 @@ bsd/security/audit/audit_syscalls.c		standard
++@@ -380,6 +450,7 @@ bsd/security/audit/audit_syscalls.c		standard
+  bsd/security/audit/audit_worker.c		optional config_audit
+  
+  bsd/pthread/pthread_shims.c		standard
+@@ -173,7 +174,7 @@ diff --git a/bsd/conf/files b/bsd/conf/files
+  bsd/pthread/pthread_priority.c		standard
+  bsd/pthread/pthread_workqueue.c		standard
+  
+-@@ -403,6 +473,7 @@ bsd/kern/kern_debug.c			standard
++@@ -403,6 +474,7 @@ bsd/kern/kern_debug.c			standard
+  bsd/kern/kern_symfile.c			standard
+  bsd/kern/kern_descrip.c			standard
+  bsd/kern/kern_guarded.c			standard

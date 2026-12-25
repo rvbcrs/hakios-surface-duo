@@ -1,0 +1,148 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: rvbcrs <11782065+rvbcrs@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 14:39:31 +0100
+Subject: [PATCH 17/48] SpringBoard: the iPhone Duo's inner display as the only
+ display: the content mode resolver made ready
+
+On 24B91020 with the inner display alone the content mode resolver never becomes
+ready, so there is no primary window scene and the clear
+SBWindowSceneAuxiliaryContentWindow keeps every touch. After
+_startResolvingContentModeOfDisplay: for a surface-type-2 display the hook gives
+the pose provider an open hinge, sets the resolver ready and gives the pipeline's
+interface orientation again.
+---
+ userland/userland/src/inject_sb.c | 114 ++++++++++++++++++++++++++++++
+ 1 file changed, 114 insertions(+)
+
+diff --git a/userland/userland/src/inject_sb.c b/userland/userland/src/inject_sb.c
+index 2934cc19..4fe3bc42 100644
+--- a/userland/userland/src/inject_sb.c
++++ b/userland/userland/src/inject_sb.c
+@@ -789,6 +789,115 @@ status_bar_scene_connected(id self, SEL selector, id scene)
+ 	}
+ }
+ 
++/*
++ * THE IPHONE DUO'S INNER DISPLAY AS THE ONLY DISPLAY (24B91020): its content mode, without which no touch arrives.
++ *
++ * SpringBoard's content mode coordinator makes one window scene the primary one. Its resolver
++ * (SBFDisplayContentModeResolver) is ready for an inner display (surface type 2) only once a cover display
++ * (surface type 1) is there too, and a phone with one screen has none: no primary window scene, no content mode.
++ * Two things then go wrong (physical, 20.12):
++ *   - -[SBWindowSceneAuxiliaryContentController _updateAuxiliaryContent...] hides its window (alpha 0) only in
++ *     content mode 2. Without one, SBWindowSceneAuxiliaryContentWindow stays over the whole screen, clear and
++ *     opaque to touches (-pointInside: is alpha > 0): backboardd's hit test gave every touch to it, UIKit sent
++ *     every one to it, and nothing on the home screen answered a finger.
++ *   - -[SpringBoard _notePipelineManagerChangedInterfaceOrientation:...] skips a scene that is not the primary
++ *     one, so the active interface orientation stayed 1 under a landscape home screen.
++ * So when the resolver starts on a lone inner display it is given what a real iPhone Duo's hinge says when the
++ * phone lies open, and made ready; the interface orientation it skipped is then given again. With the probe
++ * (hakios/epsilon/probe in iOSDUO) this gave a primary window scene, content mode 2 and orientation 4.
++ */
++static void (*original_start_resolving)(id self, SEL selector, id display);
++static void (*original_note_interface_orientation)(id self, SEL selector, long orientation, id scene, double duration,
++    BOOL force, id message);
++static long noted_orientation;
++static id noted_scene;
++
++static BOOL hinge_yes(__unused id self, __unused SEL selector) { return YES; }
++static BOOL hinge_no(__unused id self, __unused SEL selector) { return NO; }
++static long hinge_state(__unused id self, __unused SEL selector) { return 1; }
++static float hinge_degrees(__unused id self, __unused SEL selector) { return 180; }
++static float hinge_still(__unused id self, __unused SEL selector) { return 0; }
++static float hinge_progress(__unused id self, __unused SEL selector) { return 1; }
++
++/* CoreMotion's hinge angle as -[SBFDevicePoseProvider _handleAngle:] reads it: 180 degrees, open flat */
++static id
++hinge_open_flat(void)
++{
++	static Class cls;
++
++	if (cls == NULL && (cls = objc_allocateClassPair(objc_getClass("NSObject"), "HakiosHingeAngle", 0)) != NULL) {
++		class_addMethod(cls, sel_registerName("sbf_isSynthetic"), (IMP)hinge_no, "B@:");
++		class_addMethod(cls, sel_registerName("isAngleValid"), (IMP)hinge_yes, "B@:");
++		class_addMethod(cls, sel_registerName("isVelocityValid"), (IMP)hinge_no, "B@:");
++		class_addMethod(cls, sel_registerName("state"), (IMP)hinge_state, "q@:");
++		class_addMethod(cls, sel_registerName("angleDegrees"), (IMP)hinge_degrees, "f@:");
++		class_addMethod(cls, sel_registerName("mechanicalAngleDegrees"), (IMP)hinge_degrees, "f@:");
++		class_addMethod(cls, sel_registerName("velocityDegreesPerSeconds"), (IMP)hinge_still, "f@:");
++		class_addMethod(cls, sel_registerName("progress"), (IMP)hinge_progress, "f@:");
++		objc_registerClassPair(cls);
++	}
++	return cls == NULL ? NULL : ((id (*)(id, SEL))objc_msgSend)((id)cls, sel_registerName("new"));
++}
++
++static void
++note_interface_orientation(id self, SEL selector, long orientation, id scene, double duration, BOOL force, id message)
++{
++	noted_orientation = orientation;
++	noted_scene = scene;
++	original_note_interface_orientation(self, selector, orientation, scene, duration, force, message);
++}
++
++/* the interface orientation SpringBoard skipped while the scene was not primary, given again once it is */
++static void
++replay_interface_orientation(int tries)
++{
++	SEL app_get = sel_registerName("sharedApplication"), coordinator_get = sel_registerName("displayContentModeCoordinator");
++	id app = ((id (*)(id, SEL))objc_msgSend)((id)objc_getClass("UIApplication"), app_get);
++	id coordinator = app != NULL && class_getInstanceMethod(object_getClass(app), coordinator_get) ?
++	    ((id (*)(id, SEL))objc_msgSend)(app, coordinator_get) : NULL;
++	id primary = coordinator ? ((id (*)(id, SEL))objc_msgSend)(coordinator, sel_registerName("primaryWindowScene")) : NULL;
++
++	if (noted_scene == NULL || primary != noted_scene) {
++		if (tries > 0) {
++			dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), ^{
++				replay_interface_orientation(tries - 1);
++			});
++		} else {
++			say("hakios: the inner display: the window scene %p did not become the primary one (%p)\n",
++			    (void *)noted_scene, (void *)primary);
++		}
++		return;
++	}
++	say("hakios: the inner display is the primary window scene: interface orientation %ld given again\n",
++	    noted_orientation);
++	original_note_interface_orientation(app,
++	    sel_registerName("_notePipelineManagerChangedInterfaceOrientation:onWindowScene:duration:force:logMessage:"),
++	    noted_orientation, noted_scene, 0, YES, (id)CFSTR("hakios: the window scene became primary"));
++}
++
++static void
++start_resolving(id self, SEL selector, id display)
++{
++	/* 24B91020's SBFDisplayContentModeResolver: its pose provider at +0x30, _isReadyToResolve at +0x40 */
++	BOOL *ready = (BOOL *)self + 0x40;
++	id poses = *(id *)((char *)self + 0x30);
++	SEL surface = sel_registerName("surfaceType"), angle = sel_registerName("_handleAngle:");
++	id hinge;
++
++	original_start_resolving(self, selector, display);
++	if (*ready || !class_getInstanceMethod(object_getClass(display), surface) ||
++	    ((long (*)(id, SEL))objc_msgSend)(display, surface) != 2 || original_note_interface_orientation == NULL ||
++	    poses == NULL || !class_getInstanceMethod(object_getClass(poses), angle) || (hinge = hinge_open_flat()) == NULL) {
++		return;
++	}
++	/* ponytail: always open flat. The Surface Duo has a hinge sensor: its angle belongs here when the fold matters. */
++	((void (*)(id, SEL, id))objc_msgSend)(poses, angle, hinge);
++	*ready = YES;
++	((void (*)(id, SEL))objc_msgSend)(self, sel_registerName("_updateResolvedContentModesForDisplays"));
++	say("hakios: the inner display alone: the content mode resolver given an open hinge and made ready\n");
++	replay_interface_orientation(10);
++}
++
+ /*
+  * SIRI'S ORB, which is where SpringBoard dies on this port.
+  *
+@@ -2028,6 +2137,11 @@ hakios_springboard_init(void)
+ 	    (IMP)switcher_wallpaper_overlay, (IMP *)&original_switcher_wallpaper_overlay);
+ 	replace_method("SBStatusBarWindow", "windowSceneDidConnect:", 0x225717a64UL /* 24B91020 */,
+ 	    (IMP)status_bar_scene_connected, (IMP *)&original_status_bar_scene_connected);
++	if (replace_method("SpringBoard", "_notePipelineManagerChangedInterfaceOrientation:onWindowScene:duration:force:logMessage:",
++	    0x2251c277cUL /* 24B91020 */, (IMP)note_interface_orientation, (IMP *)&original_note_interface_orientation)) {
++		replace_method("SBFDisplayContentModeResolver", "_startResolvingContentModeOfDisplay:", 0x1bb41ac1cUL /* 24B91020 */,
++		    (IMP)start_resolving, (IMP *)&original_start_resolving);
++	}
+ 	/*
+ 	 * Battery hooks on UIDevice: these are the methods every app and SpringBoard itself calls, so
+ 	 * hooking them here in the SpringBoard process covers both the status bar and any app that

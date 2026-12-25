@@ -1,0 +1,246 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: rvbcrs <11782065+rvbcrs@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 10:36:21 +0100
+Subject: [PATCH 23/48] drivers/board/apple80211: iOS 27's join, and its
+ outcome in event 9
+
+iOS 27.2 sends ASSOCIATE as 656 bytes. The mode and both authentications
+are 32 bits each, so the name, the access point and the key come 4 bytes
+later than in Darwin 16.5's 592 bytes. Read with the old layout, a WPA2
+join was refused as 802.1X. struct apple80211_assoc27 is read when
+req_len is at least 656, and its fields go into the older request.
+
+IO80211 of 27.2 takes a join's outcome from event 9's own data
+(__dispatchAsyncAssocEvent): ten tries of 0x34 bytes, then the result at
+0x214, used as it is when the word at 0x218 is not 0. Event 9 carried the
+interface name alone, so the result read was whatever the reader's
+buffer held: the network joined and DHCP gave an address, but Settings
+said "Failed to join". The event now carries struct apple80211_join_done.
+ASSOCIATE_RESULT answers 0xffff while a join runs: IO80211 asks again for
+that value, and takes 0 for error -3902.
+
+Physical, Surface Duo, 2026-12-21: a WPA2 network joined from Settings
+with the password typed on the on-screen keyboard.
+---
+ drivers/board/apple80211.c        | 86 +++++++++++++++++++++++++++----
+ workbench/apple80211_test.c       | 23 ++++++++-
+ workbench/fakekernel/fakekernel.c |  2 +-
+ workbench/fakekernel/fakekernel.h |  2 +-
+ 4 files changed, 100 insertions(+), 13 deletions(-)
+
+diff --git a/drivers/board/apple80211.c b/drivers/board/apple80211.c
+index 62befdb7..fff7966d 100644
+--- a/drivers/board/apple80211.c
++++ b/drivers/board/apple80211.c
+@@ -29,7 +29,8 @@
+  * passphrase as typed (the framework does not make the key of it), and is answered at once;
+  * when the station has joined or failed, event 9 says so, and ASSOCIATE_RESULT (21) gives the
+  * outcome as one of Apple80211's result numbers, which the framework turns into its errors:
+- * 1 success, 21 "invalid PMK" (a wrong passphrase), 9 a timeout, 2 anything else.
++ * 1 success, 21 "invalid PMK" (a wrong passphrase), 9 a timeout, 2 anything else. iOS 27 sends ASSOCIATE
++ * 4 bytes wider (struct apple80211_assoc27) and takes the outcome from event 9's own data.
+  */
+ #include <kern/kalloc.h>
+ #include <kern/locks.h>
+@@ -174,6 +175,21 @@ struct apple80211_assoc {
+ 	uint8_t rest[0x250 - 0x88];
+ };
+ 
++/*
++ * ASSOCIATE as iOS 27.2 sends it (656 bytes, the Duo's 24B91020): the mode and both authentications 32 bits each, so the
++ * name, the access point and the key all come 4 bytes later than in the request above. Read as that one, a WPA2 join was
++ * an 802.1X one (the lower authentication, 1, taken for the upper), and with that undone the name was 4 bytes off.
++ */
++struct apple80211_assoc27 {
++	uint32_t version, mode, auth_lower, auth_upper, ssid_length;
++	uint8_t ssid[32];
++	uint8_t bssid[6], unused_1[2];
++	uint32_t key_version, key_length, key_cipher;
++	uint16_t key_flags, key_index;
++	uint8_t key[64];
++	uint8_t rest[656 - 0x8c];
++};
++
+ #define CIPHER_PMK              6
+ #define CIPHER_PASSPHRASE       10
+ 
+@@ -225,6 +241,20 @@ struct apple80211_link_changed {
+ 	uint8_t unused_3[4];
+ };
+ 
++/*
++ * The end of a join as iOS 27 hears it, after the name (event 9's data: IO80211 of 27.2, __dispatchAsyncAssocEvent): ten
++ * tries, each an access point and how its authentication, association and SETSSID went (left unset here), then the
++ * outcome as ASSOCIATE_RESULT has it -- taken from here where the next word is not 0, else ASSOCIATE_RESULT is asked.
++ */
++struct apple80211_join_done {
++	uint8_t tries[10][0x34];
++	uint32_t unused_0[2], extended_status, result, result_given;
++};
++
++_Static_assert(sizeof(struct apple80211_join_done) == 0x21c && offsetof(struct apple80211_join_done, result) == 0x214,
++    "the end of a join as IO80211 of 27.2 reads it");
++_Static_assert(sizeof(struct apple80211_assoc27) == 656 && offsetof(struct apple80211_assoc27, key_version) == 0x3c &&
++    offsetof(struct apple80211_assoc27, key) == 0x4c, "the association request as iOS 27.2 has it");
+ _Static_assert(sizeof(struct apple80211_assoc) == 592 && offsetof(struct apple80211_assoc, key) == 0x48,
+     "the association request as Darwin 16.5 has it");
+ _Static_assert(sizeof(struct apple80211_link_changed) == 32 && offsetof(struct apple80211_link_changed, reason) == 0x14,
+@@ -490,9 +520,9 @@ get(struct apple80211req *request)
+ 		}
+ 		return give(request, code, sizeof(code));
+ 	}
+-	case 21:                                /* how the last join went (0: not over yet) */
+-		lck_mtx_lock(&apple80211_lock);
+-		request->req_val = (int32_t)join_result;
++	case 21:                                /* how the last join went (0xffff: not over yet, which IO80211 of 27.2 */
++		lck_mtx_lock(&apple80211_lock);    /* asks again; 0 it takes for a failure, -3902) */
++		request->req_val = join_result != 0 ? (int32_t)join_result : 0xffff;
+ 		lck_mtx_unlock(&apple80211_lock);
+ 		return 0;
+ 	case 11: {                              /* what the last scan heard, one access point a request; EIO: that was all */
+@@ -689,10 +719,41 @@ set_join(const struct apple80211req *request, char *said, size_t said_size)
+ 	}
+ 	asked = kalloc_data(sizeof(*asked), Z_WAITOK | Z_ZERO);
+ 	what = kalloc_data(sizeof(*what), Z_WAITOK | Z_ZERO);
+-	if (asked == NULL || what == NULL || (error = copyin(request->req_data, asked, offsetof(struct apple80211_assoc, rest))) != 0) {
+-		error = asked == NULL || what == NULL ? ENOMEM : error;
++	if (asked == NULL || what == NULL) {
++		error = ENOMEM;
+ 		goto out;
+ 	}
++	if (request->req_len >= sizeof(struct apple80211_assoc27)) {
++		/* (iOS 27's request, put into the older one's fields: the authentication bits all fit in 16) */
++		struct apple80211_assoc27 *wide = kalloc_data(sizeof(*wide), Z_WAITOK | Z_ZERO);
++
++		if (wide == NULL || (error = copyin(request->req_data, wide, offsetof(struct apple80211_assoc27, rest))) != 0) {
++			error = wide == NULL ? ENOMEM : error;
++		} else {
++			asked->version = wide->version;
++			asked->mode = (uint16_t)wide->mode;
++			asked->auth_lower = (uint16_t)wide->auth_lower;
++			asked->auth_upper = (uint16_t)wide->auth_upper;
++			asked->ssid_length = wide->ssid_length;
++			memcpy(asked->ssid, wide->ssid, sizeof(asked->ssid));
++			memcpy(asked->bssid, wide->bssid, sizeof(asked->bssid));
++			asked->key_version = wide->key_version;
++			asked->key_length = wide->key_length;
++			asked->key_cipher = wide->key_cipher;
++			memcpy(asked->key, wide->key, sizeof(asked->key));
++		}
++		if (wide != NULL) {
++			memset_s(wide, sizeof(*wide), 0, sizeof(*wide));
++			kfree_data(wide, sizeof(*wide));
++		}
++	} else {
++		error = copyin(request->req_data, asked, offsetof(struct apple80211_assoc, rest));
++	}
++	if (error != 0) {
++		goto out;
++	}
++	hakios_say("apple80211: a join (%u bytes): a name of %u bytes, authentication %#x/%#x, a key of %u bytes of kind %u\n",
++	    request->req_len, asked->ssid_length, asked->auth_lower, asked->auth_upper, asked->key_length, asked->key_cipher);
+ 	/* (lengths and kinds only: the name, the access point and the key stay out of the log) */
+ 	snprintf(said, said_size, " (a join: a name of %u bytes, %s access point, authentication %#x/%#x, a key of %u bytes of kind %u)",
+ 	    asked->ssid_length, asked->bssid[0] | asked->bssid[1] | asked->bssid[2] | asked->bssid[3] | asked->bssid[4] |
+@@ -869,7 +930,13 @@ hakios_apple80211_event(enum hakios_sta_event event, int status)
+ 		lck_mtx_unlock(&apple80211_lock);
+ 		post(EVENT_SCAN_DONE, NULL, 0);
+ 		break;
+-	case HAKIOS_STA_JOIN_DONE:
++	case HAKIOS_STA_JOIN_DONE: {
++		/*
++		 * (with its data: posted with the name alone, the outcome IO80211 read was whatever its buffer held after the
++		 * name -- the network joined, and Settings said "Failed to join")
++		 */
++		struct apple80211_join_done done = { .result_given = 1 };
++
+ 		/*
+ 		 * Only the end of a join Darwin asked for is its outcome: one the kernel asked for itself (its own network, as
+ 		 * the radio comes on, after it was lost, or after Darwin's join failed) would be taken for that of Darwin's,
+@@ -879,10 +946,11 @@ hakios_apple80211_event(enum hakios_sta_event event, int status)
+ 			break;
+ 		}
+ 		lck_mtx_lock(&apple80211_lock);
+-		join_result = status == 0 ? 1 : status == EAUTH ? 21 : status == ETIMEDOUT ? 9 : 2;
++		join_result = done.result = status == 0 ? 1 : status == EAUTH ? 21 : status == ETIMEDOUT ? 9 : 2;
+ 		lck_mtx_unlock(&apple80211_lock);
+-		post(EVENT_ASSOC_DONE, NULL, 0);
++		post(EVENT_ASSOC_DONE, &done, sizeof(done));
+ 		break;
++	}
+ 	case HAKIOS_STA_LINK: {
+ 		struct apple80211_link_changed link = { .down = status != 1, .involuntary = status != 1 && status != 0,
+ 			                                .reason = status != 1 && status != 0 ? 4 : 0 };      /* (4: gone, not asked) */
+diff --git a/workbench/apple80211_test.c b/workbench/apple80211_test.c
+index c2177658..3e28c2ab 100644
+--- a/workbench/apple80211_test.c
++++ b/workbench/apple80211_test.c
+@@ -303,13 +303,32 @@ join(void)
+ 	    asked_join.security == HAKIOS_STA_WPA2_PSK, "the key itself");
+ 	CHECK(joins == 4, "nothing refused reached the station (four taken): %u", joins);
+ 
++	/* iOS 27's request: the authentications 32 bits wide, the name and the key 4 bytes later */
++	struct apple80211_assoc27 wide;
++
++	memset(&wide, 0, sizeof(wide));
++	wide.auth_lower = 1;
++	wide.auth_upper = 8;
++	wide.ssid_length = 4;
++	memcpy(wide.ssid, "wide", 4);
++	wide.key_cipher = CIPHER_PMK;
++	wide.key_length = 32;
++	CHECK(request(true, 20, &wide, sizeof(wide), NULL) == 0 && asked_join.ssid_length == 4 &&
++	    memcmp(asked_join.ssid, "wide", 4) == 0 && asked_join.passphrase_length == 0 && asked_join.security ==
++	    HAKIOS_STA_WPA2_PSK, "iOS 27's request of 656 bytes: a WPA2 join with the key itself");
++
+ 	/* how it went, in Apple80211's numbers */
+ 	static const struct { int status; int32_t result; } outcomes[] = { { 0, 1 }, { EAUTH, 21 }, { ETIMEDOUT, 9 }, { EIO, 2 } };
+ 	for (unsigned i = 0; i < 4; i++) {
++		struct apple80211_join_done done;
++
+ 		hakios_apple80211_event(HAKIOS_STA_JOIN_DONE, outcomes[i].status);
+ 		CHECK(request(false, 21, NULL, 0, &answered) == 0 && answered.req_val == outcomes[i].result, "%d: %d, not %d",
+ 		    outcomes[i].status, answered.req_val, outcomes[i].result);
+-		CHECK(fake_last_event.event_code == EVENT_ASSOC_DONE, "event 9 posted");
++		memcpy(&done, fake_last_event_data + 16, sizeof(done));
++		CHECK(fake_last_event.event_code == EVENT_ASSOC_DONE && fake_last_event_length == 16 + sizeof(done) &&
++		    done.result == (uint32_t)outcomes[i].result && done.result_given == 1, "event 9 carries the outcome (iOS 27): %u "
++		    "bytes, %u", fake_last_event_length, done.result);
+ 	}
+ }
+ 
+@@ -638,7 +657,7 @@ join_not_darwins(void)
+ 	assoc.ssid_length = 4;
+ 	memcpy(assoc.ssid, "cafe", 4);
+ 	CHECK(request(true, 20, &assoc, sizeof(assoc), NULL) == 0, "asked");
+-	CHECK(request(false, 21, NULL, 0, &answered) == 0 && answered.req_val == 0, "not over yet: %d", answered.req_val);
++	CHECK(request(false, 21, NULL, 0, &answered) == 0 && answered.req_val == 0xffff, "not over yet: %d", answered.req_val);
+ 	join_by_darwin = true;
+ 	hakios_apple80211_event(HAKIOS_STA_JOIN_DONE, EAUTH);
+ 	CHECK(fake_events == 1 && fake_last_event.event_code == EVENT_ASSOC_DONE, "event 9: %u events", fake_events);
+diff --git a/workbench/fakekernel/fakekernel.c b/workbench/fakekernel/fakekernel.c
+index df28af92..9701d78a 100644
+--- a/workbench/fakekernel/fakekernel.c
++++ b/workbench/fakekernel/fakekernel.c
+@@ -451,7 +451,7 @@ memset_s(void *to, size_t room, int value, size_t length)
+ 
+ struct kev_msg fake_last_event;
+ unsigned fake_events;
+-uint8_t fake_last_event_data[512];
++uint8_t fake_last_event_data[1024];
+ uint32_t fake_last_event_length, fake_event_codes[16];
+ 
+ int
+diff --git a/workbench/fakekernel/fakekernel.h b/workbench/fakekernel/fakekernel.h
+index fa686336..305a5563 100644
+--- a/workbench/fakekernel/fakekernel.h
++++ b/workbench/fakekernel/fakekernel.h
+@@ -393,7 +393,7 @@ int kev_post_msg(struct kev_msg *message);
+ extern struct kev_msg fake_last_event;  /* (its data pointers are the poster's, gone once it returns) */
+ extern unsigned fake_events;            /* how many were posted */
+ /* what the last one carried, copied: its vectors one after another (at most 512 bytes), and the codes of the last 16 */
+-extern uint8_t fake_last_event_data[512];
++extern uint8_t fake_last_event_data[1024];
+ extern uint32_t fake_last_event_length, fake_event_codes[16];
+ 
+ /* for the tests (fakekernel.c) */
