@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: rvbcrs <11782065+rvbcrs@users.noreply.github.com>
 Date: Mon, 21 Dec 2026 15:58:38 +0100
-Subject: [PATCH 26/48] Arcturus: the iPhone Duo's MercuryPoster wallpaper runs
+Subject: [PATCH 26/53] Arcturus: the iPhone Duo's MercuryPoster wallpaper runs
 
 MercuryPosterExtension ended at its start (signal 5, swift_unexpectedError
 in V68+PipelineLibrary.swift): its pipeline V68::vert + V68::Sky::frag was

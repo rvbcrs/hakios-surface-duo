@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: rvbcrs <11782065+rvbcrs@users.noreply.github.com>
 Date: Wed, 23 Dec 2026 22:58:10 +0100
-Subject: [PATCH 43/48] mkimage26: --tree, the system's files without an image
+Subject: [PATCH 43/53] mkimage26: --tree, the system's files without an image
 
 For a builder that makes its own image of them: no image of 4.7 GB that is thrown away, and no end with an
 error where that image is past one fastboot download.

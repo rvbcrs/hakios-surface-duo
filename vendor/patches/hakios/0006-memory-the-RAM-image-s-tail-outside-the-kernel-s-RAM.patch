@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: rvbcrs <11782065+rvbcrs@users.noreply.github.com>
 Date: Sat, 19 Dec 2026 21:54:59 +0100
-Subject: [PATCH 06/48] memory: the RAM image's tail outside the kernel's RAM
+Subject: [PATCH 06/53] memory: the RAM image's tail outside the kernel's RAM
  (rdtail=), from darwin
 
 Backport of darwin 3128d79c and 93a2728d onto common: disk 0's end is mapped

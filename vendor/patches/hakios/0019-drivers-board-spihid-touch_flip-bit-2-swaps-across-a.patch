@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: rvbcrs <11782065+rvbcrs@users.noreply.github.com>
 Date: Sun, 20 Dec 2026 20:53:26 +0100
-Subject: [PATCH 19/48] drivers/board/spihid: touch_flip bit 2 swaps across and
+Subject: [PATCH 19/53] drivers/board/spihid: touch_flip bit 2 swaps across and
  down
 
 For a picture turned a quarter against the panels: on the Surface Duo with the

@@ -269,6 +269,29 @@ def test_ios_is_unpacked_into_an_empty_volume(kit, monkeypatch):
         kit_build.unpack()
 
 
+def test_the_unpacked_ios_may_be_thrown_away(kit, monkeypatch):
+    """34 GB nobody needs once the images are there; the next kit's build unpacks it again."""
+    monkeypatch.setattr(kit_build, 'IOS', kit / 'v')
+    ran = []
+
+    def unpack():
+        ran.append('unpack')
+        (kit / 'v.sparsebundle').mkdir()
+
+    def system():
+        ran.append('system')
+        (kit / 'out').mkdir(exist_ok=True)
+        (kit / 'out/ios.img').touch()
+    monkeypatch.setattr(kit_build, 'STEPS', [('unpack', unpack), ('system', system)])
+    monkeypatch.setattr(kit_build, 'INPUTS', {'unpack': [], 'system': ['tools']})
+    (kit / 'tools').write_text('one kit')
+    assert duo.main(['build']) == 0
+    (kit / 'v.sparsebundle').rmdir()
+    assert duo.main(['build']) == 0 and ran == ['unpack', 'system']
+    (kit / 'tools').write_text('the next')
+    assert duo.main(['build']) == 0 and ran == ['unpack', 'system'] * 2
+
+
 def test_no_device_command_is_ever_run():
     """Nothing the build runs names adb or fastboot as a program, or loads what does (the kit's proof runs a whole build
     with stand-ins for both)."""

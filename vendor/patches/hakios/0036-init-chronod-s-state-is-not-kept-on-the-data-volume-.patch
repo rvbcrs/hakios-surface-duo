@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: rvbcrs <11782065+rvbcrs@users.noreply.github.com>
 Date: Tue, 22 Dec 2026 19:12:41 +0100
-Subject: [PATCH 36/48] init: chronod's state is not kept on the data volume of
+Subject: [PATCH 36/53] init: chronod's state is not kept on the data volume of
  the flash
 
 With /private/var on the flash (var_apfs=1) the last boot's

@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: rvbcrs <11782065+rvbcrs@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 17:52:29 +0100
-Subject: [PATCH 01/48] drivers/board/tlmm: tiled pin controllers (SM8150)
+Subject: [PATCH 01/53] drivers/board/tlmm: tiled pin controllers (SM8150)
 
 A SoC file may give pins { tile-bases, pin-tiles }: each tile's base and
 the tile of each GPIO. tlmm_pin_base() maps a pin's tile on first use;

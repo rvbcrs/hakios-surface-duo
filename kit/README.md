@@ -12,10 +12,13 @@ take, with the waiting sped up.
 
 This is a **test release**: it runs on one phone, ours. Read "Before you begin", for some of it cannot be done afterwards.
 
-It is also a **first raw version**: we made it work, and have not really optimised it yet. On our phone it shows about 46 frames
-a second on average while something moves, on a screen that can do 60. Half of the time it is above 51, and in its slowest
-moments, a tenth of the time, below 22. (Counted by HakiOS's display driver in thirteen test runs on 24 December 2026, nearly
-four minutes of movement together, with iOS started from the computer and its log on.)
+It is also still a **first raw version**: we made it work, and have only begun to make it fast. On our phone release 0.2 shows
+about 50 frames a second on average while something moves, on a screen that can do 60; release 0.1 showed 38 in the same test.
+Most frames come on time, and one in five is late, which you see as a hitch. (Counted in the log on 26 December 2026, in one
+test run of each: it moves Settings, the home screen's pages and the notifications, 14 and 20 seconds of movement, with iOS
+started from the computer. Two runs of one version differ by a few frames a second.) The graphics chip runs at its full speed
+for it, and the phone may get warmer before it slows down: 78 °C inside, where that was 70. What this costs the battery is not
+measured.
 
 ## Before you begin
 

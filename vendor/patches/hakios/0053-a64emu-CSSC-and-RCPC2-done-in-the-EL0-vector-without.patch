@@ -1,0 +1,695 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: rvbcrs <11782065+rvbcrs@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 13:07:55 +0100
+Subject: [PATCH 53/53] a64emu: CSSC and RCPC2 done in the EL0 vector, without
+ saving the thread
+
+The iPhone Duo's iOS is built for a core with SMAX, CTZ, CNT, ABS (CSSC) and LDAPUR, STLUR (RCPC2). The shared cache
+holds 0.8 million of them, pacstrip has no single instruction to put in their place, and on a Cortex-A76 each one
+traps: one to two million a second while the interface moves, 232 million in a test run of three minutes. Each went the
+whole way: the thread's state with its vector registers saved and loaded, copyin(), the way back.
+
+hakios_a64emu_fast() does them on the exception stack. hakios_emu_user() makes the one access to the program's memory;
+a fault there is caught in the EL1 vector and answers "not now", and the instruction goes the ordinary way. The two are
+compiled without vector registers, which still hold the program's values. "tl: e" says how many were done.
+
+The window server's draw calls on the phone: 45 to 55 us each before, 16 to 38 after.
+
+qemu-init: bench cssc, rcpc2 and jscvt.
+---
+ arch/arm64/kernel/a64emu.c               | 186 +++++++++++++++++------
+ drivers/board/cpufreq.c                  |   6 +
+ kernel/patches/0002-platform-arm64.patch | 110 +++++++++++++-
+ tools/qemu-init/bench.c                  |  78 +++++++++-
+ workbench/a64emu_test.c                  | 105 ++++++++++++-
+ workbench/cpufreq_driver_test.c          |   1 +
+ 6 files changed, 435 insertions(+), 51 deletions(-)
+
+diff --git a/arch/arm64/kernel/a64emu.c b/arch/arm64/kernel/a64emu.c
+index 300468bb..c150c06c 100644
+--- a/arch/arm64/kernel/a64emu.c
++++ b/arch/arm64/kernel/a64emu.c
+@@ -23,7 +23,8 @@
+  *   ABS, CNT, CTZ, SMAX/SMIN/UMAX/UMIN (CSSC)   the value, register and immediate forms, W and X
+  *
+  * (The iPhone Duo's iOS 27 is built for a core with all three. pacstrip rewrites PAuth_LR and CPA in the cache;
+- * CSSC has no one-instruction equivalent, and its 0.7 million words of the 27.2 cache come here.)
++ * CSSC has no one-instruction equivalent, and its 0.7 million words of the 27.2 cache come here, the quick way at the end
++ * of this file.)
+  *
+  * Anything else stays an undefined instruction (EXC_BAD_INSTRUCTION), as before. The first few
+  * emulations of each kind are logged with the process and the address.
+@@ -44,6 +45,8 @@
+ #include <machine/atomic.h>
+ 
+ bool hakios_a64emu(arm_context_t *context);
++bool hakios_a64emu_fast(uint64_t x[32]);
++size_t hakios_a64emu_say(char *text, size_t size);
+ 
+ enum {
+ 	EMU_RET, EMU_BR, EMU_BLR, EMU_PAC, EMU_PACGA, EMU_LDRA, EMU_RCPC2, EMU_FJCVTZS, EMU_SB, EMU_CPA, EMU_CSSC, EMU_KINDS
+@@ -111,6 +114,31 @@ user_store(user_addr_t address, uint64_t value, unsigned size)
+ 	return copyout(&value, address, size);
+ }
+ 
++/*
++ * No vector register in these: the quick way at the end of this file runs with the program's own still in them, and a
++ * compiler makes __builtin_popcountll() of CNT V0.8B.
++ */
++#if defined(__APPLE__)
++#define NO_VECTORS      __attribute__((target("+nofp+nosimd")))
++#else
++#define NO_VECTORS                              /* (the host test) */
++#endif
++
++/* What LDAPUR* (opc 1), LDAPURS* to an X (2) and to a W register (3) put there, of the SIZE bytes they read */
++static inline NO_VECTORS uint64_t
++ldapur_value(uint64_t value, unsigned size, unsigned opc)
++{
++	if (opc >= 2 && size < 8) {
++		unsigned bits = size * 8;
++
++		value = (uint64_t)((int64_t)(value << (64 - bits)) >> (64 - bits));
++		if (opc == 3) {
++			value &= 0xffffffffULL;
++		}
++	}
++	return value;
++}
++
+ /* JavaScript's ToInt32 of a double, as FJCVTZS: the result modulo 2^32, and whether it was exact */
+ static uint32_t
+ js_int32(uint64_t bits, bool *exact)
+@@ -150,7 +178,7 @@ js_int32(uint64_t bits, bool *exact)
+ }
+ 
+ /* CSSC's SMAX (opc 0), UMAX (1), SMIN (2), UMIN (3) of a and b, 32 bits wide unless x */
+-static uint64_t
++static inline NO_VECTORS uint64_t
+ cssc_minmax(unsigned opc, bool x, uint64_t a, uint64_t b)
+ {
+ 	bool is_signed = (opc & 1) == 0, is_min = (opc & 2) != 0, less;
+@@ -164,6 +192,42 @@ cssc_minmax(unsigned opc, bool x, uint64_t a, uint64_t b)
+ 	return x ? a : (uint32_t)a;
+ }
+ 
++/* What a CSSC instruction makes of its registers' values, n of Rn and m of Rm; false: INSTR is not one */
++static inline NO_VECTORS bool
++cssc(uint32_t instr, uint64_t n, uint64_t m, uint64_t *r)
++{
++	bool x = (instr >> 31) != 0;
++
++	if ((instr & 0x7fe0f000U) == 0x1ac06000U) {                     /* SMAX/UMAX/SMIN/UMIN register */
++		*r = cssc_minmax((instr >> 10) & 3, x, n, m);
++		return true;
++	}
++	if ((instr & 0x7ff00000U) == 0x11c00000U) {                     /* SMAX/UMAX/SMIN/UMIN #imm8 */
++		unsigned opc = (instr >> 18) & 3, imm = (instr >> 10) & 0xff;
++
++		*r = cssc_minmax(opc, x, n, (opc & 1) ? imm : (uint64_t)(int64_t)(int8_t)imm);
++		return true;
++	}
++	if ((instr & 0x7ffff800U) != 0x5ac01800U && (instr & 0x7ffffc00U) != 0x5ac02000U) {
++		return false;
++	}
++	if (!x) {
++		n = (uint32_t)n;
++	}
++	switch ((instr >> 10) & 0x3f) {
++	case 6:                                                         /* CTZ */
++		*r = n ? (uint64_t)__builtin_ctzll(n) : (x ? 64 : 32);
++		break;
++	case 7:                                                         /* CNT */
++		*r = (uint64_t)__builtin_popcountll(n);
++		break;
++	default:                                                        /* ABS */
++		*r = x ? ((int64_t)n < 0 ? -n : n) : (uint32_t)((int32_t)n < 0 ? -(uint32_t)n : (uint32_t)n);
++		break;
++	}
++	return true;
++}
++
+ static bool
+ emulate(arm_context_t *context, uint32_t instr, unsigned *kind)
+ {
+@@ -227,44 +291,13 @@ emulate(arm_context_t *context, uint32_t instr, unsigned *kind)
+ 		set_saved_state_pc(ss, pc + 4);
+ 		return true;
+ 	}
+-	if ((instr & 0x7ffff800U) == 0x5ac01800U || (instr & 0x7ffffc00U) == 0x5ac02000U) {     /* CTZ, CNT, ABS */
+-		bool x = (instr >> 31) != 0;
+-		uint64_t v = xreg(ss, rn, false), r;
+-
+-		if (!x) {
+-			v = (uint32_t)v;
+-		}
+-		switch ((instr >> 10) & 0x3f) {
+-		case 6:                                                 /* CTZ */
+-			r = v ? (uint64_t)__builtin_ctzll(v) : (x ? 64 : 32);
+-			break;
+-		case 7:                                                 /* CNT */
+-			r = (uint64_t)__builtin_popcountll(v);
+-			break;
+-		default:                                                /* ABS */
+-			r = x ? ((int64_t)v < 0 ? -v : v) : (uint32_t)((int32_t)v < 0 ? -(uint32_t)v : (uint32_t)v);
+-			break;
+-		}
++	uint64_t r;
++	if (cssc(instr, xreg(ss, rn, false), xreg(ss, rm, false), &r)) {
+ 		*kind = EMU_CSSC;
+ 		set_xreg(ss, rd, r, false);
+ 		set_saved_state_pc(ss, pc + 4);
+ 		return true;
+ 	}
+-	if ((instr & 0x7fc00000U) == 0x11c00000U && ((instr >> 18) & 0xf) < 4) {      /* SMAX/UMAX/SMIN/UMIN #imm8 */
+-		unsigned opc = (instr >> 18) & 3, imm = (instr >> 10) & 0xff;
+-		uint64_t b = (opc & 1) ? imm : (uint64_t)(int64_t)(int8_t)imm;
+-
+-		*kind = EMU_CSSC;
+-		set_xreg(ss, rd, cssc_minmax(opc, (instr >> 31) != 0, xreg(ss, rn, false), b), false);
+-		set_saved_state_pc(ss, pc + 4);
+-		return true;
+-	}
+-	if ((instr & 0x7fe0f000U) == 0x1ac06000U) {                     /* SMAX/UMAX/SMIN/UMIN register */
+-		*kind = EMU_CSSC;
+-		set_xreg(ss, rd, cssc_minmax((instr >> 10) & 3, (instr >> 31) != 0, xreg(ss, rn, false), xreg(ss, rm, false)), false);
+-		set_saved_state_pc(ss, pc + 4);
+-		return true;
+-	}
+ 	if ((instr & 0xffe0fc00U) == 0x9ac03000U) {                     /* PACGA */
+ 		*kind = EMU_PACGA;
+ 		set_xreg(ss, rd, xreg(ss, rn, false) ^ xreg(ss, rm, false), false);
+@@ -306,15 +339,7 @@ emulate(arm_context_t *context, uint32_t instr, unsigned *kind)
+ 				return false;
+ 			}
+ 			__builtin_arm_dmb(0x9);                         /* DMB ISHLD: acquire */
+-			if (opc >= 2 && size < 8) {                     /* LDAPURS*: sign-extended */
+-				unsigned bits = size * 8;
+-
+-				value = (uint64_t)((int64_t)(value << (64 - bits)) >> (64 - bits));
+-				if (opc == 3) {
+-					value &= 0xffffffffULL;         /* (to a W register) */
+-				}
+-			}
+-			set_xreg(ss, rd, value, false);
++			set_xreg(ss, rd, ldapur_value(value, size, opc), false);
+ 		}
+ 		set_saved_state_pc(ss, pc + 4);
+ 		return true;
+@@ -365,3 +390,76 @@ hakios_a64emu(arm_context_t *context)
+ 	}
+ 	return true;
+ }
++
++/*
++ * The quick way, for CSSC and RCPC2. The iPhone Duo's iOS executes these one or two million times a second (operator new
++ * and the window server's every draw among them), and the whole way into the kernel and back -- the thread's state with
++ * its vector registers saved and loaded, its clocks, copyin() -- costs several times the work itself. The EL0 vector
++ * (locore.s) calls this first, on the exception stack, interrupts masked, with x0..x30 in x and 0 in x[31]; true: the
++ * answer is in x and ELR_EL1 past the instruction. Nothing of the thread is saved, so nothing here may fault, block or
++ * touch a vector register (NO_VECTORS): the instruction and the program's memory are read by hakios_emu_user()
++ * (locore.s), which says so when they are not there. What cannot be done now is left to the ordinary way, untouched.
++ */
++static uint64_t emu_fast;                       /* (approximately: no atomics here) */
++
++#if !defined(hakios_emu_user)
++/* one access of 1 << (what & 3) bytes at the program's ADDRESS, what & 4: a store; true: a fault, nothing done */
++bool hakios_emu_user(uint64_t address, uint64_t *value, unsigned what);
++#endif
++
++/* LDAPUR*, LDAPURS*, STLUR* */
++static inline NO_VECTORS bool
++rcpc2_fast(uint64_t x[32], uint32_t instr)
++{
++	unsigned rt = instr & 31, rn = (instr >> 5) & 31, scale = instr >> 30, opc = (instr >> 22) & 3;
++	int64_t offset = (int64_t)((uint64_t)((instr >> 12) & 0x1ff) << 55) >> 55;
++	uint64_t address = (rn == 31 ? __builtin_arm_rsr64("SP_EL0") : x[rn]) + (uint64_t)offset, value = 0;
++
++	if (opc == 0) {
++		value = x[rt];
++		__builtin_arm_dmb(0xb);                         /* DMB ISH: release, then the store */
++		return !hakios_emu_user(address, &value, scale | 4);
++	}
++	if (opc + scale > 4) {                                  /* (unallocated: signed of 8 bytes, or of 4 to W) */
++		return false;
++	}
++	if (hakios_emu_user(address, &value, scale)) {
++		return false;
++	}
++	__builtin_arm_dmb(0x9);                                 /* DMB ISHLD: acquire */
++	x[rt] = ldapur_value(value, 1U << scale, opc);
++	return true;
++}
++
++NO_VECTORS bool
++hakios_a64emu_fast(uint64_t x[32])
++{
++	uint64_t pc = __builtin_arm_rsr64("ELR_EL1"), word = 0;
++	uint32_t instr;
++
++	if (hakios_emu_user(pc, &word, 2)) {
++		return false;
++	}
++	instr = (uint32_t)word;
++	if (!cssc(instr, x[(instr >> 5) & 31], x[(instr >> 16) & 31], &x[instr & 31]) &&
++	    !((instr & 0x3f200c00U) == 0x19000000U && rcpc2_fast(x, instr))) {
++		return false;
++	}
++	__builtin_arm_wsr64("ELR_EL1", pc + 4);
++	emu_fast++;
++	return true;
++}
++
++/* How many were done since the start, the quick way and by kind the ordinary way ("tl: e", drivers/board/cpufreq.c) */
++size_t
++hakios_a64emu_say(char *text, size_t size)
++{
++	size_t at = (size_t)snprintf(text, size, "quick %llu", (unsigned long long)emu_fast);
++
++	for (unsigned k = 0; k < EMU_KINDS && at < size; k++) {
++		if (emu_count[k] != 0) {
++			at += (size_t)snprintf(text + at, size - at, ", %s %llu", emu_names[k], (unsigned long long)emu_count[k]);
++		}
++	}
++	return at;
++}
+diff --git a/drivers/board/cpufreq.c b/drivers/board/cpufreq.c
+index c62516e4..157f755c 100644
+--- a/drivers/board/cpufreq.c
++++ b/drivers/board/cpufreq.c
+@@ -758,6 +758,12 @@ park_thread(void *arg __unused, wait_result_t wr __unused)
+ 			    park_stat.looks, gov_hinted, park_stat.unparked, park_stat.parks, !parking ? "never parked" : parked ? "parked" : "taken",
+ 			    rows, tb_ns >= 1000000 ? (tb_now - tb_said) * 1000ull / (tb_ns / 1000000ull) : 0ull);
+ 			tb_said = tb_now;
++			/* (and the instructions this processor lacks, done by the kernel: totals since the start, osfmk/arm64/a64emu.c) */
++			extern size_t hakios_a64emu_say(char *text, size_t size);
++			char emulated[192];
++
++			hakios_a64emu_say(emulated, sizeof(emulated));
++			hakios_tl("tl: e %s\n", emulated);
+ 			gov_hinted = 0;
+ 			memset(&park_stat, 0, sizeof(park_stat));
+ 			said = now;
+diff --git a/kernel/patches/0002-platform-arm64.patch b/kernel/patches/0002-platform-arm64.patch
+index ec5d2675..f4e32391 100644
+--- a/kernel/patches/0002-platform-arm64.patch
++++ b/kernel/patches/0002-platform-arm64.patch
+@@ -909,9 +909,66 @@ diff --git a/osfmk/arm64/kpc.c b/osfmk/arm64/kpc.c
+ diff --git a/osfmk/arm64/locore.s b/osfmk/arm64/locore.s
+ --- a/osfmk/arm64/locore.s
+ +++ b/osfmk/arm64/locore.s
+-@@ -980,6 +980,133 @@ el1_sp1_serror_vector_long:
++@@ -769,6 +769,8 @@ el1_sp1_synchronous_vector_long:
++ 	 * we hit post-spill lockdown point in fleh_synchronous_sp1.
++ 	 */
++ #endif /* CONFIG_SPTM */
+++	/* hakios: hakios_emu_user()'s access to the program's memory faulted: that is its answer */
+++	CHECK_EXCEPTION_CRITICAL_REGION Lhakios_emu_user_begin, Lhakios_emu_user_end, Lhakios_emu_user_fault
++ 	CHECK_EXCEPTION_CRITICAL_REGION el1_sp1_synchronous_vector_long, Lel1_sp1_synchronous_vector_long_end, EXT(el1_sp1_synchronous_vector_long_spill_failed)
++ 	CHECK_EXCEPTION_STACK EXT(el1_sp1_synchronous_vector_long_spill_failed)
++ #ifdef KERNEL_INTEGRITY_KTRR
++@@ -979,7 +981,226 @@ el1_sp1_serror_vector_long:
++ 	mov		sp, x1
+  .endmacro
+  
+++/*
+++ * hakios: bool hakios_emu_user(uint64_t address, uint64_t *value, unsigned what)
+++ *
+++ * One unprivileged access to the program's memory for hakios_a64emu_fast(), on the exception stack: 1 << (what & 3)
+++ * bytes loaded into *value or, what & 4, stored from it. A page that is not there (or a bad address) brings the
+++ * processor to el1_sp1_synchronous_vector_long, which finds the access between the two labels and comes to
+++ * Lhakios_emu_user_fault: the exception registers become the undefined instruction's again, as the way on wants them,
+++ * and the answer is true. (No eret: level, stack and masks are those of the call.)
+++ */
+++	.align 2
+++	.globl EXT(hakios_emu_user)
+++LEXT(hakios_emu_user)
+++	mrs		x9, ELR_EL1
+++	mrs		x10, SPSR_EL1
+++	ldr		x12, [x1]
+++	adr		x11, Lhakios_emu_user_begin
+++	add		x11, x11, w2, uxtw #3
+++	br		x11
+++Lhakios_emu_user_begin:							// entry n (8 bytes) for what n
+++	ldtrb	w12, [x0]
+++	b		Lhakios_emu_user_end
+++	ldtrh	w12, [x0]
+++	b		Lhakios_emu_user_end
+++	ldtr	w12, [x0]
+++	b		Lhakios_emu_user_end
+++	ldtr	x12, [x0]
+++	b		Lhakios_emu_user_end
+++	sttrb	w12, [x0]
+++	b		Lhakios_emu_user_end
+++	sttrh	w12, [x0]
+++	b		Lhakios_emu_user_end
+++	sttr	w12, [x0]
+++	b		Lhakios_emu_user_end
+++	sttr	x12, [x0]
+++	b		Lhakios_emu_user_end
+++Lhakios_emu_user_end:
+++	str		x12, [x1]
+++	mov		x0, #0
+++	ret
+++Lhakios_emu_user_fault:
+++	msr		ELR_EL1, x9
+++	msr		SPSR_EL1, x10
+++	mov		x9, #0x02000000
+++	msr		ESR_EL1, x9
+++	mov		x0, #1
+++	ret
+++
+  el0_synchronous_vector_64_long:
+ +#if !__ARM_KERNEL_PROTECT__
+ +	/*
+@@ -940,7 +997,7 @@ diff --git a/osfmk/arm64/locore.s b/osfmk/arm64/locore.s
+ +	movz	w2, #0xf801
+ +	movk	w2, #0x6230, lsl #16
+ +	cmp		w1, w2
+-+	b.ne	Lhakios_tb_pass
+++	b.ne	Lhakios_emu_try
+ +	ubfx	x1, x0, #17, #3						// Op2
+ +	cmp		x1, #2
+ +	b.hi	Lhakios_tb_pass
+@@ -1036,14 +1093,59 @@ diff --git a/osfmk/arm64/locore.s b/osfmk/arm64/locore.s
+ +	ldp		x2, x3, [sp, #16]
+ +	ldp		x0, x1, [sp], #32
+ +	ERET_NO_STRAIGHT_LINE_SPECULATION
+++
+++	/*
+++	 * hakios: an undefined instruction (ESR: EC 0, IL 1, nothing else). Most are CSSC's and RCPC2's, which the iPhone
+++	 * Duo's iOS is full of and this processor lacks: hakios_a64emu_fast() (osfmk/arm64/a64emu.c) does those here, without the thread's
+++	 * state saved. It gets all the general registers as an array on the exception stack, 0 at number 31, and changes
+++	 * one of them and ELR_EL1; the flags are the program's own again with SPSR_EL1.
+++	 */
+++.macro HAKIOS_EMU_REGISTERS op
+++	\op		x2, x3, [sp, #16]
+++	\op		x4, x5, [sp, #32]
+++	\op		x6, x7, [sp, #48]
+++	\op		x8, x9, [sp, #64]
+++	\op		x10, x11, [sp, #80]
+++	\op		x12, x13, [sp, #96]
+++	\op		x14, x15, [sp, #112]
+++	\op		x16, x17, [sp, #128]
+++	\op		x18, x19, [sp, #144]
+++	\op		x20, x21, [sp, #160]
+++	\op		x22, x23, [sp, #176]
+++	\op		x24, x25, [sp, #192]
+++	\op		x26, x27, [sp, #208]
+++	\op		x28, x29, [sp, #224]
+++.endmacro
+++Lhakios_emu_try:
+++	mov		w1, #0x02000000
+++	cmp		w0, w1
+++	b.ne	Lhakios_tb_pass
+++	ldp		x2, x3, [sp, #16]
+++	ldp		x0, x1, [sp], #32
+++	stp		x0, x1, [sp, #-256]!
+++	HAKIOS_EMU_REGISTERS stp
+++	stp		x30, xzr, [sp, #240]
+++	mov		x0, sp
+++	bl		EXT(hakios_a64emu_fast)
+++	cbz		w0, Lhakios_emu_pass
+++	HAKIOS_EMU_REGISTERS ldp
+++	ldr		x30, [sp, #240]
+++	ldp		x0, x1, [sp], #256
+++	ERET_NO_STRAIGHT_LINE_SPECULATION
+++Lhakios_emu_pass:
+++	HAKIOS_EMU_REGISTERS ldp
+++	ldr		x30, [sp, #240]
+++	ldp		x0, x1, [sp], #256
+++	b		Lhakios_tb_go
+ +Lhakios_tb_pass:
+ +	ldp		x2, x3, [sp, #16]
+ +	ldp		x0, x1, [sp], #32
+++Lhakios_tb_go:
+ +#endif /* !__ARM_KERNEL_PROTECT__ */
+  	EL0_64_VECTOR	sync
+  	EL0_64_VECTOR_SWITCH_TO_KERN_STACK
+  	adrp	x1, EXT(fleh_synchronous)@page			// Load address for fleh
+-@@ -1061,15 +1188,48 @@ check_ktrr_sctlr_trap:
++@@ -1061,15 +1282,48 @@ check_ktrr_sctlr_trap:
+  	.text
+  	.align 2
+  fleh_dispatch64:
+@@ -1093,7 +1195,7 @@ diff --git a/osfmk/arm64/locore.s b/osfmk/arm64/locore.s
+  	cmp		x23, #(PSR64_MODE_EL0)
+  	bne		1f
+  
+-@@ -1949,6 +2109,21 @@ Lskip_el0_eret_mapping:
++@@ -1949,6 +2203,21 @@ Lskip_el0_eret_mapping:
+  #endif /* !__ARM_KERNEL_PROTECT__ */
+  
+  Lexception_return_restore_registers:
+diff --git a/tools/qemu-init/bench.c b/tools/qemu-init/bench.c
+index 9e35afb3..55fa1f36 100644
+--- a/tools/qemu-init/bench.c
++++ b/tools/qemu-init/bench.c
+@@ -5,7 +5,8 @@
+  * one before it), not one machine against another: under QEMU without hardware help each is many times
+  * what a phone takes.
+  *
+- *   bench [WHAT] [COUNT]       WHAT: syscall, time, pipe, switch, fork, fault, zero, mach; all of them without it
++ *   bench [WHAT] [COUNT]       WHAT: syscall, time, pipe, switch, fork, fault, zero, mach, cssc,
++ *                            rcpc2, jscvt; all of them without it
+  *
+  * Its last line puts every number on one line, "bench: syscall=N time=N ...", for a script to compare
+  * (tools/qemu-bench.sh).
+@@ -243,6 +244,76 @@ bench_mach(unsigned count)
+ 	return start;
+ }
+ 
++/*
++ * An instruction this processor lacks, done by the kernel: SMAX and CTZ (CSSC), which the EL0 vector does without
++ * saving the thread (osfmk/arm64/a64emu.c), and FJCVTZS, which goes the whole way. A wrong answer, or another register,
++ * the flags or a vector register changed on the way, is "failed". On a processor that has them it is their own time.
++ */
++static int64_t
++bench_cssc(unsigned count)
++{
++	int64_t start = now_us();
++	uint64_t wrong = 0;
++
++	for (unsigned i = 0; i < count; i += 2) {
++		uint64_t a = i, b = (uint64_t)count - i, most = a > b ? a : b, zeros = 64 - (uint64_t)__builtin_clzll(b & -b) - 1;
++		register uint64_t x9 __asm__("x9") = a, x28 __asm__("x28") = b, x30 __asm__("x30"), x3 __asm__("x3");
++		uint64_t less;
++
++		__asm__ volatile (
++			"movi v31.2d, #0xffffffff\n\tcmp x9, x28\n\t"
++			".inst 0x9adc613e\n\t"                /* smax x30, x9, x28 */
++			".inst 0xdac01b83\n\t"                /* ctz x3, x28 */
++			"cset %0, lt\n\tfmov x16, d31\n\tcmp x16, #0\n\tcinc %0, %0, eq\n\tcinc %0, %0, eq"
++			: "=&r" (less), "+r" (x9), "+r" (x28), "=&r" (x30), "=&r" (x3) : : "x16", "v31", "cc");
++		wrong |= (x30 ^ most) | (x3 ^ zeros) | (x9 ^ a) | (x28 ^ b) | (less ^ (a < b));
++	}
++	return wrong ? -1 : per_time(start, count);
++}
++
++/* STLUR, LDAPUR and LDAPURSH (RCPC2), the quick way too; every 4096th time on a page not touched yet, which takes the whole way */
++static int64_t
++bench_rcpc2(unsigned count)
++{
++	unsigned pages = count / 4096 + 1;
++	long memory = syscall6(SYS_mmap, 0, (long)pages * PAGE, PROT_RW, MAP_PRIVATE | MAP_ANON, -1, 0);
++	int64_t start = now_us();
++	uint64_t wrong = 0;
++
++	if (memory < 0) {
++		return -1;
++	}
++	for (unsigned i = 0; i < count; i += 3) {
++		uint64_t value = 0x0123456789abc000ull + i, back, half;
++		uint64_t place = (uint64_t)memory + (uint64_t)(i / 4096) * PAGE + 64;
++
++		__asm__ volatile (
++			"mov x9, %2\n\tmov x10, %3\n\t.inst 0xd90f812a\n\t"          /* stlur x10, [x9, #248] */
++			".inst 0xd94f812b\n\tmov %0, x11\n\t"                           /* ldapur x11, [x9, #248] */
++			".inst 0x598f812c\n\tmov %1, x12"                                /* ldapursh x12, [x9, #248] */
++			: "=&r" (back), "=&r" (half) : "r" (place), "r" (value) : "x9", "x10", "x11", "x12", "memory");
++		wrong |= (back ^ value) | (half ^ (uint64_t)(int64_t)(int16_t)value) | (*(volatile uint64_t *)(place + 248) ^ value);
++	}
++	start = per_time(start, count);
++	syscall6(SYS_munmap, memory, (long)pages * PAGE, 0, 0, 0, 0);
++	return wrong ? -1 : start;
++}
++
++static int64_t
++bench_jscvt(unsigned count)
++{
++	int64_t start = now_us();
++	uint64_t wrong = 0;
++
++	for (unsigned i = 0; i < count; i++) {
++		uint64_t out;
++
++		__asm__ volatile ("scvtf d1, %1\n\t.inst 0x1e7e0020\n\tmov %0, x0" : "=r" (out) : "r" ((uint64_t)i) : "x0", "v1", "cc");
++		wrong |= out ^ i;
++	}
++	return wrong ? -1 : per_time(start, count);
++}
++
+ static const struct {
+ 	const char *name, *what;
+ 	int64_t (*run)(unsigned count);
+@@ -256,6 +327,9 @@ static const struct {
+ 	{ "fault", "a fresh page touched: fault, zeroed page, mapping", bench_fault, 16384 },
+ 	{ "zero", "a page zeroed in user space (dc zva), no fault", bench_zero, 65536 },
+ 	{ "fork", "fork, exit, wait", bench_fork, 300 },
++	{ "cssc", "SMAX or CTZ, which this processor may lack: the quick way", bench_cssc, 200000 },
++	{ "rcpc2", "STLUR, LDAPUR or LDAPURSH, the same: the quick way", bench_rcpc2, 200001 },
++	{ "jscvt", "FJCVTZS, the same: the whole way", bench_jscvt, 200000 },
+ };
+ 
+ void
+@@ -292,7 +366,7 @@ command_bench(int argc, char **argv)
+ 		at = ns < 0 ? append(line, at, sizeof(line), "failed") : append_number(line, at, sizeof(line), (uint64_t)ns);
+ 	}
+ 	if (ran == 0) {
+-		say("bench [syscall|time|pipe|switch|mach|fault|zero|fork] [COUNT]\n");
++		say("bench [syscall|time|pipe|switch|mach|fault|zero|fork|cssc|rcpc2|jscvt] [COUNT]\n");
+ 		return;
+ 	}
+ 	append(line, at, sizeof(line), "\n");
+diff --git a/workbench/a64emu_test.c b/workbench/a64emu_test.c
+index d98251a9..e88e8908 100644
+--- a/workbench/a64emu_test.c
++++ b/workbench/a64emu_test.c
+@@ -124,6 +124,30 @@ static int copyin_atomic64(user_addr_t from, uint64_t *to) { return atomic_acces
+ static int copyout_atomic32(uint32_t value, user_addr_t to) { return atomic_access(to, &value, 4, true); }
+ static int copyout_atomic64(uint64_t value, user_addr_t to) { return atomic_access(to, &value, 8, true); }
+ 
++/* the vector's quick way (hakios_a64emu_fast): ELR_EL1, SP_EL0 */
++static uint64_t fake_elr, fake_sp;
++#define __builtin_arm_rsr64(name)               (strcmp((name), "SP_EL0") == 0 ? fake_sp : fake_elr)
++#define __builtin_arm_wsr64(name, value)        ((void)(fake_elr = (value)))
++
++/* the vector's access to the program's memory (locore.s): 1 << (what & 3) bytes, what & 4 a store; true: not there */
++static bool
++hakios_emu_user(uint64_t address, uint64_t *value, unsigned what)
++{
++	size_t size = (size_t)1 << (what & 3);
++
++	if (!in_user(address, size)) {
++		return true;
++	}
++	if (what & 4) {
++		memcpy(&user_mem[address - USER_BASE], value, size);
++	} else {
++		*value = 0;
++		memcpy(value, &user_mem[address - USER_BASE], size);
++	}
++	return false;
++}
++#define hakios_emu_user hakios_emu_user
++
+ /* (what the emulator logs -- the first few of each kind -- is only counted) */
+ static unsigned emu_lines;
+ 
+@@ -434,6 +458,85 @@ armv9_instructions(void)
+ 	CHECK(!trap() && PC == CODE, "dac19bfe left");
+ }
+ 
++/*
++ * The quick way does the CSSC and RCPC2 instructions, and only those, as the emulator above does: every form, over registers
++ * that are the same, x29, x30 and the zero register among them. What it leaves, it leaves untouched.
++ */
++static void
++fast_as_the_slow(void)
++{
++	static const uint32_t forms[] = {
++		0x5ac01800, 0xdac01800, 0x5ac01c00, 0xdac01c00, 0x5ac02000, 0xdac02000,         /* CTZ, CNT, ABS: W, X */
++		0x1ac06000, 0x9ac06000, 0x1ac06400, 0x9ac06400, 0x1ac06800, 0x9ac06800, 0x1ac06c00, 0x9ac06c00,
++		0x11c00000, 0x91c00000, 0x11c40000, 0x91c40000, 0x11c80000, 0x91c80000, 0x11cc0000, 0x91cc0000,
++	};
++	static const uint32_t others[] = { 0x91d00441, 0xd4200000, 0x00000000, 0xf9400020, 0xd65f0bff, 0x5ac02441 };
++	static const unsigned regs[] = { 0, 1, 2, 17, 18, 28, 29, 30, 31 };
++	static const uint64_t values[] = { 0, 1, 5, 0x7f, 0x80, 0xff, 0x7fffffff, 0x80000000, 0xffffffff, 0x100000000ull,
++		0x8000000000000000ull, 0xfffffffffffffffdull, 0x123456789abcdef0ull };
++	uint64_t x[32], done = 0;
++
++	for (unsigned f = 0; f < sizeof(forms) / sizeof(forms[0]); f++) {
++		bool imm = (forms[f] & 0x7ff00000) == 0x11c00000, two = (forms[f] & 0x7fe0f000) == 0x1ac06000;
++
++		for (unsigned i = 0; i < 9 * 9 * 9; i++) {
++			unsigned rd = regs[i % 9], rn = regs[i / 9 % 9], rm = regs[i / 81];
++			uint32_t instr = forms[f] | rn << 5 | rd | (two ? rm << 16 : 0) | (imm ? (uint32_t)(values[i % 13] & 0xff) << 10 : 0);
++
++			thread_at(instr);
++			for (unsigned n = 0; n < 31; n++) {
++				X(n) = values[(n * 7 + i) % 13];
++			}
++			memcpy(x, context.ss.x, 31 * sizeof(x[0]));
++			x[31] = 0;
++			fake_elr = CODE;
++			CHECK(trap() && hakios_a64emu_fast(x), "%#x left", instr);
++			CHECK(memcmp(x, context.ss.x, 31 * sizeof(x[0])) == 0 && fake_elr == PC, "%#x: x%u %#llx, not %#llx", instr, rd,
++			    (unsigned long long)x[rd], (unsigned long long)(rd < 31 ? X(rd) : 0));
++			done++;
++		}
++	}
++	CHECK(done == 22 * 729, "%llu", (unsigned long long)done);
++	for (unsigned i = 0; i < sizeof(others) / sizeof(others[0]); i++) {
++		thread_at(others[i]);
++		memcpy(x, context.ss.x, 31 * sizeof(x[0]));
++		x[31] = 0;
++		fake_elr = CODE;
++		CHECK(!hakios_a64emu_fast(x) && fake_elr == CODE && memcmp(x, context.ss.x, 31 * sizeof(x[0])) == 0, "%#x taken", others[i]);
++	}
++	/* LDAPUR, LDAPURS, STLUR of every size, unallocated ones among them: from x0 and from SP; and at a bad address */
++	for (unsigned i = 0; i < 4 * 4 * 5 * 3; i++) {
++		static const int offsets[] = { 0, 8, -8, 255, 3 };
++		unsigned size = i % 4, opc = i / 4 % 4, where = i / 80, rt = i % 3 ? 5 : 31;
++		uint32_t instr = 0x19000000u | size << 30 | opc << 22 | (uint32_t)(offsets[i / 16 % 5] & 0x1ff) << 12 | (where == 1 ? 31 : 0) << 5 | rt;
++		uint8_t before[sizeof(user_mem)], after[sizeof(user_mem)];
++		bool slow, quick;
++
++		thread_at(instr);
++		for (unsigned k = 0; k < 0x400; k++) {
++			user_mem[0x600 + k] = (uint8_t)(k * 37 + 129);
++		}
++		X(5) = 0x8182838485868788ull;
++		if (where == 2) {
++			X(0) = 0x300000000ull;
++		}
++		memcpy(x, context.ss.x, 31 * sizeof(x[0]));
++		x[31] = 0;
++		fake_elr = CODE;
++		fake_sp = context.ss.sp;
++		memcpy(before, user_mem, sizeof(before));
++		quick = hakios_a64emu_fast(x);
++		memcpy(after, user_mem, sizeof(after));
++		memcpy(user_mem, before, sizeof(before));
++		slow = trap();
++		CHECK(quick == slow && fake_elr == PC, "%#x: %d, not %d", instr, quick, slow);
++		CHECK(memcmp(x, context.ss.x, 31 * sizeof(x[0])) == 0, "%#x: x5 %#llx, not %#llx", instr, (unsigned long long)x[5], (unsigned long long)X(5));
++		CHECK(memcmp(after, user_mem, sizeof(after)) == 0, "%#x: memory", instr);
++	}
++	fake_elr = 0x200000000ull;              /* a page that went away since */
++	CHECK(!hakios_a64emu_fast(x) && fake_elr == 0x200000000ull, "no page");
++}
++
+ #if defined(__aarch64__)
+ /* the processor's FJCVTZS W0, D1 (qemu-aarch64's has JSCVT): the result and Z */
+ static uint32_t
+@@ -515,7 +618,7 @@ main(int argc, char **argv)
+ 		{ "acquire_load_whole", acquire_load_whole }, { "ldraa_load_whole", ldraa_load_whole },
+ 		{ "release_store_whole", release_store_whole }, { "unaligned_and_bad", unaligned_and_bad },
+ 		{ "pac_unallocated_left", pac_unallocated_left }, { "each_instruction", each_instruction },
+-		{ "armv9_instructions", armv9_instructions },
++		{ "armv9_instructions", armv9_instructions }, { "fast_as_the_slow", fast_as_the_slow },
+ #if defined(__aarch64__)
+ 		{ "against_the_processor", against_the_processor },
+ #endif
+diff --git a/workbench/cpufreq_driver_test.c b/workbench/cpufreq_driver_test.c
+index 58b30c04..d1869e88 100644
+--- a/workbench/cpufreq_driver_test.c
++++ b/workbench/cpufreq_driver_test.c
+@@ -104,6 +104,7 @@ void hakios_cpufreq_init(void);
+ /* the kernel's log beside the console (board/input.c): what the parking of the small cores says there is not looked at */
+ void hakios_tl(const char *format, ...) __printflike(1, 2);
+ void hakios_tl(const char *format __unused, ...) {}
++size_t hakios_a64emu_say(char *text, size_t size) { return (size_t)snprintf(text, size, "quick 0"); }
+ 
+ /*
+  * (cpu_gov=0 in every scenario that raises the clocks: the governor board/cpufreq.c starts after them looks at the

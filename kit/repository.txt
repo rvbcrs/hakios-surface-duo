@@ -24,7 +24,9 @@ tools/build_uefi.sh
 tools/check_public_sources.py
 tools/check_uefi.py
 tools/duet_stage.py
+tools/duo-fps.jobs
 tools/duo.py
+tools/duo_fps.py
 tools/hakios-macos-env.sh
 tools/hakios.py
 tools/hakios_ram.py
@@ -47,11 +49,14 @@ tools/twrp_zip.py
 tools/ulog_ram.py
 
 tests/fake_phone.py
+tests/fb_scale.c
 tests/ram_payload_host.c
 tests/ram_payload_lzma_host.c
 tests/ram_payload_relocation_host.c
 tests/ram_payload_sec_host.c
 tests/test_duet_stage.py
+tests/test_duo_fps.py
+tests/test_fb_scale.py
 tests/test_gpu_firmware.py
 tests/test_hakios_ram.py
 tests/test_hakios_tool.py

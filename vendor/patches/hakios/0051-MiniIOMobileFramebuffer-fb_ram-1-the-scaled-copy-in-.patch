@@ -1,0 +1,275 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: rvbcrs <11782065+rvbcrs@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 13:07:55 +0100
+Subject: [PATCH 51/53] MiniIOMobileFramebuffer: fb_ram=1, the scaled copy in
+ vector rows and stripes
+
+The presenter scales iOS's picture to the panel's on the processor. On the Surface Duo that was 13.3 ms a frame: the
+screen's memory was mapped as a device's, a row went pixel by pixel, and one slow core held up the rest of its quarter
+of the screen. With fb_ram=1 the memory is mapped as the RAM it is, the rows are done with NEON (fb_scale.h), and the
+threads take stripes of 16 rows as they get to them. 2.6 to 3.7 ms a frame.
+---
+ drivers/iokit/MiniIOMobileFramebuffer.cpp | 67 ++++++++++++++-----
+ drivers/iokit/fb_scale.h                  | 78 +++++++++++++++++++++++
+ 2 files changed, 130 insertions(+), 15 deletions(-)
+ create mode 100644 drivers/iokit/fb_scale.h
+
+diff --git a/drivers/iokit/MiniIOMobileFramebuffer.cpp b/drivers/iokit/MiniIOMobileFramebuffer.cpp
+index dc606a62..ca57e82e 100644
+--- a/drivers/iokit/MiniIOMobileFramebuffer.cpp
++++ b/drivers/iokit/MiniIOMobileFramebuffer.cpp
+@@ -26,6 +26,7 @@
+ #include <libkern/c++/OSCollectionIterator.h>
+ #include <kern/thread_call.h>
+ #include <kern/thread.h>
++#include <kern/cpu_number.h>
+ #include <kern/clock.h>
+ #include <pexpert/pexpert.h>
+ #include <sys/systm.h>
+@@ -41,6 +42,7 @@ extern struct vc_info vinfo;            /* the boot framebuffer, as the text con
+ #include <IOKit/IOKernelReporters.h>
+ 
+ #include "MiniIOSurface.h"
++#include "fb_scale.h"
+ 
+ extern "C" void hakios_tl(const char * format, ...) __printflike(1, 2);
+ /* hakios: once user space owns the console the kernel's IOLog reaches no log we can read: say it in the loader's */
+@@ -155,7 +157,7 @@ static TUNABLE(uint32_t, gFBCoverX, "fbcover_x", 0);
+  * user (hw.backlight.fold 2). It may begin before the framebuffer does, in the page that one begins in (the Surface Duo's:
+  * -88). Without it the cover display is always at fbcover_x.
+  */
+-static TUNABLE(int32_t, gFBCoverLeftX, "fbcover_left", -1);
++static TUNABLE_WRITEABLE(int32_t, gFBCoverLeftX, "fbcover_left", -1);
+ static TUNABLE(uint32_t, gFBCoverWidth, "fbcover_w", 0);
+ static TUNABLE(uint32_t, gFBInnerWidth, "fbinner_w", 0);
+ static TUNABLE(uint32_t, gFBInnerHeight, "fbinner_h", 0);
+@@ -314,6 +316,34 @@ static TUNABLE(uint32_t, gFlip, "fb_flip", 1);
+  * kept the kernel at a second of processor time in two; the phone ran at 85 C, its cores held at 1.2-1.5 GHz.
+  */
+ static TUNABLE(uint32_t, gScanout, "fb_scanout", 1);
++/*
++ * Boot-arg fb_ram=1 (0 by default): the screen's memory is ordinary RAM, though outside the kernel's own window (the
++ * Surface Duo's, which our pre-stage took there). The kernel maps such memory as device memory, where each pixel's store
++ * goes out on the bus alone: 13 ms for a frame of 2556x1800 with four cores at it. With this it is mapped once more, as
++ * RAM that is not cached, whose stores the processor gathers. Not for a screen that is device memory under a hypervisor.
++ */
++static TUNABLE(uint32_t, gScreenRAM, "fb_ram", 0);
++extern "C" uint64_t hakios_normal_nc_lo, hakios_normal_nc_hi;   /* osfmk/arm/pmap/pmap.c: wimg_to_pte() */
++extern "C" vm_offset_t ml_io_map_wcomb(vm_offset_t phys_addr, vm_size_t size);
++
++static void
++screenAsRAM(void)
++{
++	const vm_size_t bytes = (vm_size_t) vinfo.v_height * vinfo.v_rowbytes;
++	vm_offset_t mapped;
++
++	if (!gScreenRAM || hakios_normal_nc_hi != 0 || vinfo.v_physaddr == 0) {
++		return;                 /* (once: two displays may share the screen) */
++	}
++	hakios_normal_nc_lo = trunc_page(vinfo.v_physaddr);
++	hakios_normal_nc_hi = round_page(vinfo.v_physaddr + bytes);
++	mapped = ml_io_map_wcomb(vinfo.v_physaddr, bytes);
++	if (mapped != 0) {
++		vinfo.v_baseaddr = mapped;
++		printf("MiniIOMobileFramebuffer: the screen's %lu KB at %#llx mapped as RAM (fb_ram)\n", (unsigned long) (bytes >> 10),
++		    (unsigned long long) vinfo.v_physaddr);
++	}
++}
+ #define INTF_INTR_CLEAR         0x1c8
+ extern "C" void loader_screen_shown(uint64_t phys);
+ extern "C" void loader_screen_shown_frame(uint64_t phys, uint32_t width, uint32_t height, uint32_t stride);
+@@ -614,6 +644,7 @@ public:
+ 	/* how the display is doing: frames and time spent drawing them here since fStatSince */
+ 	uint32_t        fStatFrames;
+ 	uint64_t        fStatSince, fStatDrawing;
++	uint32_t        fStatRowsBy[8];         /* the rows each processor scaled (the first eight) */
+ 	/* ... and how evenly: the time from each frame to the next, counted by the millisecond (the last count: longer) */
+ 	uint64_t        fLastFrame;
+ 	uint32_t        fFrameTimes[FRAME_TIMES + 1], fFramePauses, fFrameLongest;
+@@ -950,6 +981,7 @@ IOMobileFramebuffer::start(IOService * provider)
+ 		    vinfo.v_depth);
+ 		return false;
+ 	}
++	screenAsRAM();
+ 	fLock = IOLockAlloc();
+ 	fFlipLock = IOLockAlloc();
+ 	fSwapLock = IOLockAlloc();
+@@ -1787,6 +1819,7 @@ struct RowJob {
+ 	int32_t         cy0, cy1;               /* the rows of [py0, py1) that are on the panel (as cx0, cx1 its columns) */
+ 	bool            filter, unscaled, over;
+ 	uint64_t        target;                 /* the panel's readout it is for (scanWaitRows()) */
++	mutable int32_t next;                   /* without one: the first row nobody has taken yet (drawShare()) */
+ };
+ 
+ void
+@@ -1831,13 +1864,7 @@ IOMobileFramebuffer::drawRows(const RowJob * job, int32_t y0, int32_t y1, uint32
+ 				const uint32_t * lower = (const uint32_t *) (pixels + (size_t) (sy + row + 1) * stride) + sx;
+ 				uint32_t first = fColumn[cx0], last = fColumn[cx1 - 1] + 1 < (uint32_t) sw ? fColumn[cx1 - 1] + 1 : fColumn[cx1 - 1];
+ 
+-				uint32_t * __restrict mixed = blendRow;
+-
+-				for (uint32_t c = first; c <= last; c++) {
+-					uint32_t a = upper[c], b = lower[c];
+-
+-					mixed[c] = a == b ? a : blend(a, b, weight);           /* (most of a screen is the same as next to it) */
+-				}
++				fb_mix_rows(blendRow + first, upper + first, lower + first, weight, last - first + 1);
+ 				from = blendRow;
+ 			}
+ 		} else {
+@@ -1857,7 +1884,9 @@ IOMobileFramebuffer::drawRows(const RowJob * job, int32_t y0, int32_t y1, uint32
+ 				}
+ 			}
+ 		}
+-		if (filter) {
++		if (filter && !job->over) {
++			fb_scale_row(to + cx0, from, fColumn + cx0, fColumnWeight + cx0, (uint32_t) (cx1 - cx0), (uint32_t) sw);
++		} else if (filter) {
+ 			const uint32_t * __restrict column = fColumn + cx0;
+ 			const uint16_t * __restrict weights = fColumnWeight + cx0;
+ 			uint32_t * __restrict out = to + cx0;
+@@ -1866,7 +1895,7 @@ IOMobileFramebuffer::drawRows(const RowJob * job, int32_t y0, int32_t y1, uint32
+ 				uint32_t c = column[i], w = weights[i], a = from[c];
+ 				uint32_t value = w == 0 || a == from[c + 1] ? a : blend(a, from[c + 1], w);
+ 
+-				out[i] = job->over ? over(value, out[i]) : value;
++				out[i] = over(value, out[i]);
+ 			}
+ 		} else if (job->over) {
+ 			for (int32_t x = cx0; x < cx1; x++) {
+@@ -1881,24 +1910,28 @@ IOMobileFramebuffer::drawRows(const RowJob * job, int32_t y0, int32_t y1, uint32
+ 	if (!timely || !scanInTime(y0 > 0 ? y0 : 0, job->target)) {
+ 		__atomic_fetch_add(&fScanLate, 1, __ATOMIC_RELAXED);
+ 	}
++	__atomic_fetch_add(&fStatRowsBy[(unsigned) cpu_number() % 8], (uint32_t) (y1 - y0), __ATOMIC_RELAXED);
+ }
+ 
+ /*
+  * Share `share` of fThreads of a layer's rows. Written for a readout of the panel (job->target), the
+  * shares are stripes taken in turn, so that all the drawers go down the frame together, top first,
+  * ahead of the readout that comes down after them: the top of the frame is done almost at once and
+- * the frame needs to be begun only a little before its readout. Without, each share is one block.
++ * the frame needs to be begun only a little before its readout. Without, whoever is free takes the
++ * next stripe: with equal blocks a frame waited for the slowest core that had one (the Surface Duo,
++ * 26 December: 13 ms for four drawers, on Cortex-A76 and A55 as they came).
+  */
+ #define SCAN_STRIPE     16
+ 
+ void
+ IOMobileFramebuffer::drawShare(const RowJob * job, unsigned share, uint32_t * blendRow)
+ {
+-	int32_t rows = job->cy1 - job->cy0;
+-
+ 	if (job->target == 0) {
+-		drawRows(job, job->cy0 + (int32_t) ((int64_t) rows * share / fThreads),
+-		    job->cy0 + (int32_t) ((int64_t) rows * (share + 1) / fThreads), blendRow);
++		int32_t y;
++
++		while ((y = __atomic_fetch_add(&job->next, SCAN_STRIPE, __ATOMIC_RELAXED)) < job->cy1) {
++			drawRows(job, y, y + SCAN_STRIPE < job->cy1 ? y + SCAN_STRIPE : job->cy1, blendRow);
++		}
+ 		return;
+ 	}
+ 	for (int32_t y = job->cy0 + (int32_t) share * SCAN_STRIPE; y < job->cy1; y += (int32_t) fThreads * SCAN_STRIPE) {
+@@ -2465,6 +2498,7 @@ IOMobileFramebuffer::drawLayer(MiniIOSurface * s, const int32_t * src, const int
+ 	job.cx1 = cx1;
+ 	job.cy0 = cy0;
+ 	job.cy1 = cy1;
++	job.next = cy0;
+ 	job.filter = filter;
+ 	job.unscaled = px1 - px0 == sw && py1 - py0 == sh && px0 >= 0 && (uint32_t) px1 <= fPanelWidth;
+ 	job.target = fComposing ? 0 : fScanTarget;      /* (into RAM: no readout to keep pace with until the copy) */
+@@ -3063,6 +3097,9 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
+ 		    fStatFrames * NSEC_PER_SEC / nanos, drawing / fStatFrames / NSEC_PER_USEC,
+ 		    waiting / fStatFrames / NSEC_PER_USEC, fStatOnBeat, fStatOnBeat ? beat / fStatOnBeat / NSEC_PER_USEC : 0,
+ 		    fStatHeld, fStatLost, fStatSwapsLate);
++		IOLog("MiniIOMobileFramebuffer: %s: rows scaled by cpu 0 to 7: %u %u %u %u %u %u %u %u\n", getName(), fStatRowsBy[0],
++		    fStatRowsBy[1], fStatRowsBy[2], fStatRowsBy[3], fStatRowsBy[4], fStatRowsBy[5], fStatRowsBy[6], fStatRowsBy[7]);
++		bzero(fStatRowsBy, sizeof(fStatRowsBy));
+ 		IOLog("MiniIOMobileFramebuffer: %u swaps came before the GPU work of their surface, %u of them shown without it\n",
+ 		    fStatStale, fStatStaleShown);
+ 		if (fFlipCount != 0) {
+diff --git a/drivers/iokit/fb_scale.h b/drivers/iokit/fb_scale.h
+new file mode 100644
+index 00000000..87b0fa47
+--- /dev/null
++++ b/drivers/iokit/fb_scale.h
+@@ -0,0 +1,78 @@
++/*
++ * The two steps of a bilinear row, for MiniIOMobileFramebuffer.cpp's drawRows(), sixteen bytes at a time (NEON): each
++ * channel is (a * (256 - w) + b * w) >> 8, to the bit what blend() there makes of it. Built for the Mac as well, where
++ * the two are compared. (The kernel's exception entry keeps all of v0 to v31, so its code may use them.)
++ */
++#ifndef FB_SCALE_H
++#define FB_SCALE_H
++
++#include <stdint.h>
++#include <arm_neon.h>
++
++/* `n` pixels of rows `a` and `b` mixed: `w` (0 to 255) of 256 of the second. */
++static inline void
++fb_mix_rows(uint32_t * out, const uint32_t * a, const uint32_t * b, uint32_t w, uint32_t n)
++{
++	const uint8x16_t second = vdupq_n_u8((uint8_t) w);
++	uint32_t i = 0;
++
++	/* a * 256 - a * w + b * w: what is above 16 bits on the way is gone again at the end */
++	for (; i + 4 <= n; i += 4) {
++		uint8x16_t p = vreinterpretq_u8_u32(vld1q_u32(a + i)), q = vreinterpretq_u8_u32(vld1q_u32(b + i));
++		uint16x8_t lo = vmlsl_u8(vshll_n_u8(vget_low_u8(p), 8), vget_low_u8(p), vget_low_u8(second));
++		uint16x8_t hi = vmlsl_high_u8(vshll_high_n_u8(p, 8), p, second);
++
++		lo = vmlal_u8(lo, vget_low_u8(q), vget_low_u8(second));
++		hi = vmlal_high_u8(hi, q, second);
++		vst1q_u32(out + i, vreinterpretq_u32_u8(vshrn_high_n_u16(vshrn_n_u16(lo, 8), hi, 8)));
++	}
++	for (; i < n; i++) {
++		uint32_t rb = ((a[i] & 0xff00ff) * (256 - w) + (b[i] & 0xff00ff) * w) >> 8 & 0xff00ff;
++		uint32_t ga = ((a[i] >> 8 & 0xff00ff) * (256 - w) + (b[i] >> 8 & 0xff00ff) * w) & 0xff00ff00;
++
++		out[i] = rb | ga;
++	}
++}
++
++/*
++ * `n` pixels of a panel's row out of the `in` of `from`: pixel i is from[column[i]] with weights[i] of 256 of the one
++ * after it. The columns go up; the last pixel of `from` has a weight of 0, and nothing after it is read.
++ */
++static inline void
++fb_scale_row(uint32_t * out, const uint32_t * from, const uint32_t * column, const uint16_t * weights, uint32_t n, uint32_t in)
++{
++	static const uint8_t each[16] = { 0, 0, 0, 0, 2, 2, 2, 2, 4, 4, 4, 4, 6, 6, 6, 6 };      /* a weight for all four channels */
++	const uint8x16_t spread = vld1q_u8(each);
++	uint32_t i = 0, pairs = n;
++
++	while (pairs > 0 && column[pairs - 1] + 1 >= in) {
++		pairs--;                        /* (these have no pixel after theirs to load) */
++	}
++	for (; i + 4 <= pairs; i += 4) {
++		uint32x4_t p = vcombine_u32(vld1_u32(from + column[i]), vld1_u32(from + column[i + 1]));
++		uint32x4_t q = vcombine_u32(vld1_u32(from + column[i + 2]), vld1_u32(from + column[i + 3]));
++		uint8x16_t a = vreinterpretq_u8_u32(vuzp1q_u32(p, q)), b = vreinterpretq_u8_u32(vuzp2q_u32(p, q));
++		uint16x4_t four = vld1_u16(weights + i);
++		uint8x16_t w = vqtbl1q_u8(vreinterpretq_u8_u16(vcombine_u16(four, four)), spread);
++		uint16x8_t lo = vmlsl_u8(vshll_n_u8(vget_low_u8(a), 8), vget_low_u8(a), vget_low_u8(w));
++		uint16x8_t hi = vmlsl_high_u8(vshll_high_n_u8(a, 8), a, w);
++
++		lo = vmlal_u8(lo, vget_low_u8(b), vget_low_u8(w));
++		hi = vmlal_high_u8(hi, b, w);
++		vst1q_u32(out + i, vreinterpretq_u32_u8(vshrn_high_n_u16(vshrn_n_u16(lo, 8), hi, 8)));
++	}
++	for (; i < n; i++) {
++		uint32_t w = weights[i], a = from[column[i]];
++
++		if (w != 0) {
++			uint32_t b = from[column[i] + 1];
++			uint32_t rb = ((a & 0xff00ff) * (256 - w) + (b & 0xff00ff) * w) >> 8 & 0xff00ff;
++			uint32_t ga = ((a >> 8 & 0xff00ff) * (256 - w) + (b >> 8 & 0xff00ff) * w) & 0xff00ff00;
++
++			a = rb | ga;
++		}
++		out[i] = a;
++	}
++}
++
++#endif

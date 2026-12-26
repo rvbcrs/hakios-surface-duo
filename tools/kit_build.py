@@ -172,6 +172,8 @@ def keys():
 
 
 def build(after=' Next: ./duo install'):
+    if not _bundle().exists() and not finished():
+        (WORK / 'done/unpack').unlink(missing_ok=True)      # (its 34 GB were thrown away, and a step needs them)
     problems = check_computer()
     if problems:
         raise ValueError('\n'.join(problems))

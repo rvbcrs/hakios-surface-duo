@@ -160,7 +160,7 @@ def metal_libraries(rootfs, base):
     return list(dict.fromkeys(list(base) + list(METAL_EXTRA) + sorted(found)))
 
 
-def small_image_with_gpu_firmware(probe=None, probe_target='SpringBoard'):
+def small_image_with_gpu_firmware(probe=None, probe_target='SpringBoard', jobs=None):
     # The small image again, with the Duo's own GPU firmware (tools/prepare_gpu_firmware.py, pinned in
     # sources.json) in fw/, stored plain: board/adreno.c reads it where it lies. The input tree is read-only:
     # a copy in OUT. Not distributable (Qualcomm's firmware): it stays in build/.
@@ -172,7 +172,7 @@ def small_image_with_gpu_firmware(probe=None, probe_target='SpringBoard'):
     # (the tree too: a library of ours rebuilt into it alone, as libhakios-sb.dylib by inj26.sh, is a new image)
     newest = max([(IOS / 'root26-darwin.apfs').stat().st_mtime] + [f.stat().st_mtime for f in (ARCTURUS, WIFI_BOARD, SENSOR_FILES / 'manifest') if f.exists()] +
                  [f.lstat().st_mtime for f in (IOS / 'root26-darwin-tree').rglob('*')])
-    if probe:
+    if probe or jobs:
         image = OUT / 'root26-darwin-fw-probe.apfs'     # (never the cached image without it)
     elif image.exists() and image.stat().st_mtime > newest:
         return image
@@ -204,6 +204,10 @@ def small_image_with_gpu_firmware(probe=None, probe_target='SpringBoard'):
         shutil.copyfile(probe, tree / 'lib/libduo-probe.dylib')
         with open(tree / 'etc/inject.conf', 'a') as conf:
             conf.write(f'/hakios/lib/libduo-probe.dylib {probe_target}\n')    # (the file ends in a newline)
+    if jobs:
+        # DIAGNOSTIC (--jobs): more lines for init's list of commands, after the usual ones
+        with open(tree / 'etc/rc.jobs', 'a') as out:
+            out.write(jobs.read_text())
     subprocess.run([sys.executable, HAKIOS / 'tools/apfs/mkapfs.py', '-z', '--plain', 'fw',
                     '-o', image, f'hakios={tree}'], check=True)
     return image
@@ -332,7 +336,10 @@ def boot_args(touch=True, trace_display=False, gpu=False, metal=False, flash=Fal
     # and cpufreq parks the A55s while the A76s have room (park_small=1; 0 keeps them in). (Was 0x2b, the A76s
     # alone, from before the kernel told the two kinds apart.)
     # cpufreq=1 thermal=2: the bootloader leaves the cores at their lowest frequency; the limiter holds them under
-    # 70 C (hakios/epsilon's cpufreq and thermal nodes; home screen in 60 s instead of 180, 2026-12-20).
+    # 78 C (hakios/epsilon's cpufreq and thermal nodes; the vendor's own device tree slows the GPU at 85, HakiOS's default
+    # of 70 had the A76s at 1.7 to 2.0 of 2.4 GHz while the interface moved, 2026-12-26).
+    # ddr=2: the most memory bandwidth asked of RPMh; fb_ram=1: the screen's memory mapped as ordinary RAM (the copy to
+    # it 13 ms a frame without, 3 with).
     # battery=1: the two packs' fuel gauges and the charger's USB input, read only (hakios/epsilon's gauge node).
     # flash: the system on userdata, read through the loader (ufs=2: Qualcomm's UFS driver in the UEFI), read only
     storage = 'ufs=2 root_apfs=ufs_userdata' if flash else 'ufs=0'
@@ -350,8 +357,8 @@ def boot_args(touch=True, trace_display=False, gpu=False, metal=False, flash=Fal
     # buttons=1: the side button and the volume keys; backlight=2 bl_backend=dark: the side button turns the panel black
     # (the display alone: the system sleeps only with syssleep=1, which is not given).
     args = (f'cpumask=0x7f bootcpu=7 armcpu-timer-ppi=19 {storage} gpu={int(gpu)} metal={int(metal)} wifi=0 bt=0 '
-            'cpufreq=1 ddr=0 adsp=0 sound=0 cam=0 haptic=0 sensors=0 backlight=2 bl_backend=dark '
-            f'touchscreen={int(touch)} buttons=1 battery=1 thermal=2 systrace=1 launchd_unsecure_cache=1 '
+            'cpufreq=1 ddr=2 adsp=0 sound=0 cam=0 haptic=0 sensors=0 backlight=2 bl_backend=dark '
+            f'touchscreen={int(touch)} buttons=1 battery=1 thermal=2 th_trip=780 th_clear=720 fb_ram=1 systrace=1 launchd_unsecure_cache=1 '
             f'console_scale=2 loader_return_after=3600 epoch={int(time.time())}')
     if duo:
         # The screen iOS is told about, by default at 2 pixels a point (the Duo's own 3 is 5.7 million pixels a frame
@@ -457,6 +464,8 @@ def main():
                              'instead of the iPhone12,1 ones; output in build/hackios-080/v68-272')
     parser.add_argument('--probe-sb', type=Path, metavar='DYLIB',
                         help='DIAGNOSTIC: a library of ours put in SpringBoard too (hakios/epsilon/probe)')
+    parser.add_argument('--jobs', type=Path, metavar='FILE',
+                        help='DIAGNOSTIC: more commands run after the start (etc/rc.jobs): tools/duo-fps.jobs, the frame rate test')
     parser.add_argument('--probe-target', default='SpringBoard', metavar='PROCESS',
                         help='DIAGNOSTIC: the process --probe-sb goes into instead of SpringBoard')
     options = parser.parse_args()
@@ -477,7 +486,7 @@ def main():
     import boards
     socs, devices = boards.usable('epsilon')
     board = devices['epsilon']
-    if board['soc'] != 'sm8150' or not set(board['features']) <= {'touch-spi-hid', 'gpu-a660', 'cpufreq-epss', 'battery-bq27742', 'modem-sm8150', 'wifi-wcn3990', 'buttons-pmic', 'slpi-sm8150'}:
+    if board['soc'] != 'sm8150' or not set(board['features']) <= {'touch-spi-hid', 'gpu-a660', 'cpufreq-epss', 'battery-bq27742', 'modem-sm8150', 'wifi-wcn3990', 'buttons-pmic', 'slpi-sm8150', 'ddr-rpmh'}:
         raise SystemExit('Expected the epsilon first-boot profile')
     kernel = KERNEL.read_bytes()
     own = kept_storage(board, options, kernel)
@@ -499,7 +508,7 @@ def main():
         raise SystemExit('flash27.apfs reaches past write-first: the kept data would be overwritten by the next flash')
     if options.flash:
         build_flashboot(bool(options.duo))
-    small = small_image_with_gpu_firmware(options.probe_sb, options.probe_target) if 'gpu-a660' in board['features'] else IOS / 'root26-darwin.apfs'
+    small = small_image_with_gpu_firmware(options.probe_sb, options.probe_target, options.jobs) if 'gpu-a660' in board['features'] else IOS / 'root26-darwin.apfs'
     data = OUT / 'epsilon.board'
     data.write_text(loader_board(socs['epsilon']['platform'], options.fb_base, own))
     identity = OUT / 'identity.bin'

@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: rvbcrs <11782065+rvbcrs@users.noreply.github.com>
 Date: Wed, 23 Dec 2026 22:36:46 +0100
-Subject: [PATCH 42/48] darwin: the images made with programs built before
+Subject: [PATCH 42/53] darwin: the images made with programs built before
 
 HAKIOS_PREBUILT=DIR: root26-darwin.sh and unpack.sh take our programs, pacstrip,
 unzbm and the empty data volume from DIR and call no compiler. unpack.sh also

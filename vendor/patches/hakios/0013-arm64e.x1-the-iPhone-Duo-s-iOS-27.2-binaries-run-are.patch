@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: rvbcrs <11782065+rvbcrs@users.noreply.github.com>
 Date: Sun, 20 Dec 2026 00:11:46 +0100
-Subject: [PATCH 13/48] arm64e.x1: the iPhone Duo's iOS 27.2 binaries run, are
+Subject: [PATCH 13/53] arm64e.x1: the iPhone Duo's iOS 27.2 binaries run, are
  stripped and imaged
 
 Every Mach-O of iOS 27.2 24B91020 (iPhone19,4) has CPU subtype 12 (arm64e.x1).

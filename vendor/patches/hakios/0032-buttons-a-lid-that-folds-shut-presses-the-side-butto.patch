@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: rvbcrs <11782065+rvbcrs@users.noreply.github.com>
 Date: Tue, 22 Dec 2026 07:48:36 +0100
-Subject: [PATCH 32/48] buttons: a lid that folds shut presses the side button
+Subject: [PATCH 32/53] buttons: a lid that folds shut presses the side button
  (buttons { lid, lid-closed })
 
 A phone that folds has a Hall sensor on a pin of the SoC, at one level while the halves are

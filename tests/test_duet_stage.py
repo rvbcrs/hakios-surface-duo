@@ -197,6 +197,15 @@ int main(int argc, char **argv) {
         stream = packed[4096:4096 + struct.unpack_from('<Q', packed, 16)[0]]
         self.assertEqual(lzma.decompress(stream, format=lzma.FORMAT_ALONE), full)
 
+    def test_a_boot_line_the_loader_would_refuse_is_not_packed(self):
+        duet = bytearray(openduet())
+        duet[PAYLOAD_AT:] = duet_stage.xnup([('loader.efi', b'L' * 100)])
+        kernel = duet_stage.xnup([('kernel', b'K' * 5000), ('cmdline', b'ufs=2\0')])
+        room = duet_stage.BOOT_LINE_MOST - len('adreno_zap_unload=0 x= ufs=2')
+        duet_stage.full_payload(bytes(duet), kernel, boot_args='x=' + 'a' * room)
+        with self.assertRaisesRegex(ValueError, 'boot line'):
+            duet_stage.full_payload(bytes(duet), kernel, boot_args='x=' + 'a' * (room + 1))
+
     def test_firmware_unpacks_the_packed_payload_and_points_the_tree_at_it(self):
         """RamPayloadCore.c and the pinned decoder as DuetBds builds them (IOSDUO_DUET_PACKED)."""
         if not (MU / LZMA_LIBRARY).exists() or not shutil.which('clang'):

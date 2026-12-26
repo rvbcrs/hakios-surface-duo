@@ -31,6 +31,7 @@ import ram_payload
 from prepare_uefi import MU, ROOT
 
 PAGE = 4096
+BOOT_LINE_MOST = 1023 - 119    # XNU takes 1023 characters, and on the Duo the loader puts 119 of its own first (run.c, seen 2026-12-26)
 BUILD = MU / 'Build/Duo1RamPkg-Duet/DEBUG_CLANGPDB'
 DUET_BDS_GUID = '5d1f0c2e-8b7a-4c63-9e4d-2f6a1b3c7d90'   # firmware/Duo1RamPkg/DuetBds.inf
 HLOS1 = (0x83722000, 0x85700000)                         # WOA map: RamPayloadSec may reserve ABL's tree/RAM disk here
@@ -112,6 +113,9 @@ def full_payload(duet, payload, resident=None, boot_args='', one_shot=False):
         names.add(b'epoch')     # the time this image was built, wrong at every start: the PMIC's clock has it (init.c, clock_rtc)
     kept = [word for word in theirs.get('cmdline', b'\0').rstrip(b'\0').split() if word.split(b'=')[0] not in names]
     theirs['cmdline'] = b' '.join([first] + kept) + b'\0'
+    if len(theirs['cmdline']) - 1 > BOOT_LINE_MOST:
+        raise ValueError(f'The boot line is {len(theirs["cmdline"]) - 1} characters, {BOOT_LINE_MOST} at most: '
+                         'the loader would not start the kernel')
     if resident is not None:
         theirs['resident'] = resident
     raw = xnup(list(own.items()) + list(theirs.items()))

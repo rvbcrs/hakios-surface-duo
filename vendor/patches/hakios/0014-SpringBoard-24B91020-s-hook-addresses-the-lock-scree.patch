@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: rvbcrs <11782065+rvbcrs@users.noreply.github.com>
 Date: Sun, 20 Dec 2026 00:11:46 +0100
-Subject: [PATCH 14/48] SpringBoard: 24B91020's hook addresses; the lock screen
+Subject: [PATCH 14/53] SpringBoard: 24B91020's hook addresses; the lock screen
  taken away on iOS 27
 
 inj26.sh: the five method addresses of iOS 27.2 24B91020 (iPhone19,4), from its

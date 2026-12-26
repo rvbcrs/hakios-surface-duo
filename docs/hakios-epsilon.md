@@ -1234,8 +1234,9 @@ Design and plan: `docs/superpowers/specs/2026-12-23-distribution-kit-design.md`,
   the README's line runs it, with a `curl` that served `build/release`, in the folder of an older kit. It fetched the newer kit,
   checked it and unpacked it over the older one; six of the eight build steps were "done before", `system` and `prestage` were made
   again in 8.5 minutes, and the guide then waited for a phone until Ctrl-C. A second run fetched `SHA256SUMS` alone and was at
-  the phone at once. The parts with a phone ran on `tests/fake_phone.py` alone that far. The line itself was not
-  tried from GitHub, whose repository is still private.
+  the phone at once. The parts with a phone ran on `tests/fake_phone.py` alone that far. Once the repository and
+  release `v0.1-test` were public, the line itself was run from GitHub without a login, in an empty folder: 9 seconds to the first
+  question. In the first half minute after the release was published its files still gave a 404.
 - **The guide on the owner's phone** (physical, 2026-12-25, evening): the owner ran `./duo` in `build/duo-kit`, with the images
   made already, and updated the phone from slot b's `duet-081-standalone10`. The owner: it works, the phone is updated. On the
   computer: the nine files of the new backup match their checksums, its `boot_b` begins with `standalone10`, and the log of the start
@@ -1250,6 +1251,27 @@ Design and plan: `docs/superpowers/specs/2026-12-23-distribution-kit-design.md`,
 
 ## Touch over the hinge, and turning iOS off (2026-12-24)
 
+- **Speed** (physical, from RAM, 2026-12-26; `tools/duo-fps.jobs` moves Settings, the home screen's pages and the
+  notifications, `tools/duo_fps.py` counts): 38.2 frames a second while it moves with the settings of 2026-12-25, 50.5 with
+  what follows; the median from frame to frame 16.8 ms (the panel's 60 Hz), 19% of the frames over 20 ms. Runs of one image
+  differ by a few frames a second.
+  - The display driver's copy to the panel 13.3 to 2.6 ms a frame: `fb_ram=1`, vector rows, stripes over four cores.
+  - The GPU at 585 MHz instead of 257 (`default-speed`), the memory's bandwidth asked for (`ddr=2`).
+  - The live wallpaper 160 to 6.5 ms a frame: the shader compiler left local variables of more than 256 bytes, or of 16-bit
+    vectors, in memory (`scratchToLocal`, Arcturus's `compiler.cpp`).
+  - **Instructions this processor lacks.** The iPhone Duo's iOS is built for CSSC (`SMAX`, `CTZ`, ...) and RCPC2 (`LDAPUR`,
+    `STLUR`); the Cortex-A76 has neither, `pacstrip` leaves some 0.8 million of them in the shared cache, and the kernel does
+    each when it traps: 232 million in one run of three minutes, one to two million a second while the interface moves. They
+    went the whole way into the kernel; now the EL0 vector does them (`hakios_a64emu_fast`). A draw call in the window
+    server 45 to 55 us before, 16 to 38 after; its processor time a frame 9.7 to 8.1 ms (median), 19.0 to 16.1 (90%).
+  - The limiter's trip 78 C (was 70): 65 C on average and 77 at most over the run, 62 and 71 before.
+  - Tried and left: tiles for passes of fewer than 32 draws (`metal_gmem_draws=8` and `4`): the GPU's time 14.9 s to 17.1 and
+    16.6.
+  - Not done: the instructions rewritten in the cache itself, out of line, so that nothing traps (a new `userdata`).
+  - **In `boot_b`** (2026-12-26, with the owner's word): `duet-081-oneshot-fast`, by the ZIP in TWRP started from RAM; read back
+    the same by the ZIP and over `adb`, the verified-boot record unchanged. Its payload had run from RAM to the lock screen;
+    this image had not. The owner reported the same day that it starts by itself and is much faster. What the GPU's fixed
+    585 MHz costs the battery is not measured.
 - **The slider to turn off lies across both screens.** The touch controller has two panels, each with a finger of its own,
   so a finger dragged over the hinge was lifted from one and landed on the other, and every drag ended there.
   `spihid_protocol.h` now makes one finger of it: one that was dragged up to the hinge and leaves its panel there is waited

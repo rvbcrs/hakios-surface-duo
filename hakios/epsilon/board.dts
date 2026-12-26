@@ -20,7 +20,8 @@
 	// "buttons-pmic" (2026-12-21): power and the two volume keys, read from the PM8150, boot-arg buttons=1; buttons { }.
 	// "slpi-sm8150" (2026-12-22): the sensor DSP, for how the two halves are folded; adsp_step=N, or adsp=1 with
 	// sensors=2 (tools/hakios_ram.py --sensors); adsp { } below.
-	features = "touch-spi-hid", "gpu-a660", "cpufreq-epss", "battery-bq27742", "modem-sm8150", "wifi-wcn3990", "buttons-pmic", "slpi-sm8150";
+	// "ddr-rpmh" (2026-12-25): the memory's bandwidth asked of RPMh, boot-arg ddr=2 (ddr=1 only looks).
+	features = "touch-spi-hid", "gpu-a660", "cpufreq-epss", "battery-bq27742", "modem-sm8150", "wifi-wcn3990", "buttons-pmic", "slpi-sm8150", "ddr-rpmh";
 
 	// The Wi-Fi radio (Linux sm8150.dtsi wifi@18800000, qcom,wcn3990-wifi).
 	wifi {
@@ -146,7 +147,7 @@
 		zap-must-authenticate;
 		speeds-khz = <257000 345000 427000 499200 585000>; // speed bin 0, slowest first
 		speed-levels = <64 128 192 224 256>; // gpu_opp_table_v2's opp-microvolt less one (the vendor's +1)
-		default-speed = <1>;            // 257 MHz: what the earlier A640 driver ran this phone's GPU at
+		default-speed = <5>;            // 585 MHz, the most it is rated for (was 257; frames measured 2026-12-26)
 	};
 
 	// How tools/boot.py --hakios and ./bench start this phone: the Duo 1 answers "surfaceduo" in fastboot

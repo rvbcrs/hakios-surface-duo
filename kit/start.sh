@@ -4,7 +4,7 @@
 #   /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/rvbcrs/hakios-surface-duo/main/start.sh)"
 #
 # The same line goes on where it stopped, and brings a newer kit when there is one. Written for macOS's own bash 3.2.
-RELEASE=v0.1-test
+RELEASE=v0.2-test
 FROM=https://github.com/rvbcrs/hakios-surface-duo/releases/download/$RELEASE
 LINE='/bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/rvbcrs/hakios-surface-duo/main/start.sh)"'
 BREW=/opt/homebrew/bin/brew

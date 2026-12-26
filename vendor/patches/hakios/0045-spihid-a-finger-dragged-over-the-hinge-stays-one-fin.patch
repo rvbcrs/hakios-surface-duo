@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: rvbcrs <11782065+rvbcrs@users.noreply.github.com>
 Date: Fri, 25 Dec 2026 11:31:06 +0100
-Subject: [PATCH 45/48] spihid: a finger dragged over the hinge stays one
+Subject: [PATCH 45/53] spihid: a finger dragged over the hinge stays one
  finger
 
 A touch screen of two panels has one finger a panel, so that a drag over the hinge was lifted from one and

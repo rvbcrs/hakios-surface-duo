@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: rvbcrs <11782065+rvbcrs@users.noreply.github.com>
 Date: Sat, 19 Dec 2026 22:34:40 +0100
-Subject: [PATCH 10/48] pacstrip: CPA (checked pointer arithmetic) to
+Subject: [PATCH 10/53] pacstrip: CPA (checked pointer arithmetic) to
  ADD/SUB/MADD/MSUB; CSSC counted
 
 The iPhone Duo's 27.2 cache has 4.75 million ADDPT/SUBPT/MADDPT words in ordinary

@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: rvbcrs <11782065+rvbcrs@users.noreply.github.com>
 Date: Mon, 21 Dec 2026 10:35:48 +0100
-Subject: [PATCH 20/48] drivers/board/bq27742: the battery from the Surface
+Subject: [PATCH 20/53] drivers/board/bq27742: the battery from the Surface
  Duo's two fuel gauges
 
 A TI bq27742 fuel gauge for each battery pack, each on its own I2C serial

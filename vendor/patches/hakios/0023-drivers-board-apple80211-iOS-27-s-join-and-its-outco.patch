@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: rvbcrs <11782065+rvbcrs@users.noreply.github.com>
 Date: Mon, 21 Dec 2026 10:36:21 +0100
-Subject: [PATCH 23/48] drivers/board/apple80211: iOS 27's join, and its
+Subject: [PATCH 23/53] drivers/board/apple80211: iOS 27's join, and its
  outcome in event 9
 
 iOS 27.2 sends ASSOCIATE as 656 bytes. The mode and both authentications

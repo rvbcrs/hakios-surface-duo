@@ -90,6 +90,12 @@ class RamTests(unittest.TestCase):
         self.assertIn(' cpufreq=1 ', ram.boot_args())
         self.assertIn(' thermal=2 ', ram.boot_args())
 
+    def test_the_speed_settings_measured_on_the_phone(self):
+        # (2026-12-26: 38 frames a second while the interface moves without them, 50 with)
+        for setting in (' ddr=2 ', ' fb_ram=1 ', ' th_trip=780 ', ' th_clear=720 '):
+            self.assertIn(setting, ram.boot_args())
+        self.assertIn('default-speed = <5>;', (ram.ROOT / 'hakios/epsilon/board.dts').read_text())
+
     def test_touch_is_on_unless_refused(self):
         self.assertIn(' touchscreen=1 ', ram.boot_args())
         self.assertIn(' touchscreen=0 ', ram.boot_args(touch=False))
@@ -124,6 +130,20 @@ class RamTests(unittest.TestCase):
                 with self.assertRaisesRegex(SystemExit, 'not the pinned file'):
                     ram.small_image_with_gpu_firmware()
             self.assertFalse((root / 'out').exists())    # nothing built from a file that is not the pinned one
+
+    def test_jobs_follow_the_usual_ones_and_never_reach_the_kept_image(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root, none = Path(tmp), Path(tmp) / 'none'
+            (root / 'ios/root26-darwin-tree/etc').mkdir(parents=True)
+            (root / 'ios/root26-darwin-tree/etc/rc.jobs').write_text('usual\n')
+            (root / 'ios/root26-darwin.apfs').touch()
+            (root / 'sources.json').write_text('{"sm8150_gpu_reference": {"firmware": {"files": {}}}}')
+            (root / 'more.jobs').write_text('more\n')
+            with patch.multiple(ram, ROOT=root, OUT=root / 'out', IOS=root / 'ios', ARCTURUS=none, WIFI_BOARD=none,
+                                SENSOR_FILES=none), patch.object(ram.subprocess, 'run'):
+                image = ram.small_image_with_gpu_firmware(jobs=root / 'more.jobs')
+            self.assertEqual((root / 'out/root26-darwin-tree/etc/rc.jobs').read_text(), 'usual\nmore\n')
+            self.assertNotEqual(image.name, 'root26-darwin-fw.apfs')     # (the one for daily use)
 
     @checkout
     def test_filter_preserves_boot_files_and_input(self):

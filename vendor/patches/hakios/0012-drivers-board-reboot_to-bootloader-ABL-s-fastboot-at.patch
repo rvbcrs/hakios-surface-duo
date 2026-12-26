@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: rvbcrs <11782065+rvbcrs@users.noreply.github.com>
 Date: Sun, 20 Dec 2026 00:11:46 +0100
-Subject: [PATCH 12/48] drivers/board: reboot_to=bootloader, ABL's fastboot at
+Subject: [PATCH 12/53] drivers/board: reboot_to=bootloader, ABL's fastboot at
  the next start without keys
 
 Qualcomm's ABL starts its fastboot when the reason FASTBOOT_MODE (2) is in the

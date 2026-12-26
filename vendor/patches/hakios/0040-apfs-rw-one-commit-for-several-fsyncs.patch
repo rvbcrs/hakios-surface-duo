@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: rvbcrs <11782065+rvbcrs@users.noreply.github.com>
 Date: Wed, 23 Dec 2026 09:36:52 +0100
-Subject: [PATCH 40/48] apfs-rw: one commit for several fsyncs
+Subject: [PATCH 40/53] apfs-rw: one commit for several fsyncs
 
 Nearly every fsync(2) made a commit of its own, 200 to 350 KB each. An
 fsync that waited for another's commit, and finds that one begun after

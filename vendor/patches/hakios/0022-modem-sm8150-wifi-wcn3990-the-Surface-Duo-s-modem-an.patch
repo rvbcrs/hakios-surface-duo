@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: rvbcrs <11782065+rvbcrs@users.noreply.github.com>
 Date: Mon, 21 Dec 2026 10:36:15 +0100
-Subject: [PATCH 22/48] modem-sm8150, wifi-wcn3990: the Surface Duo's modem and
+Subject: [PATCH 22/53] modem-sm8150, wifi-wcn3990: the Surface Duo's modem and
  its Wi-Fi radio
 
 modem-sm8150: board/mpss.c starts an SM8150's modem as the Surface Duo has

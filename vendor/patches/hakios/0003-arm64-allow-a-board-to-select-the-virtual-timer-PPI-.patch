@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: rvbcrs <11782065+rvbcrs@users.noreply.github.com>
 Date: Fri, 18 Dec 2026 20:23:55 +0100
-Subject: [PATCH 03/48] arm64: allow a board to select the virtual timer PPI on
+Subject: [PATCH 03/53] arm64: allow a board to select the virtual timer PPI on
  GICv3
 
 ---

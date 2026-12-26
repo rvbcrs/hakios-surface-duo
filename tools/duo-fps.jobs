@@ -1,0 +1,10 @@
+# The frame rate test on the Surface Duo's two unfolded panels (tools/hakios_ram.py --jobs; tools/duo_fps.py reads the log).
+# rwtouch writes behind the touch driver's quarter turn (touch_flip=6): what lies at U across and V down the picture is
+# V 1-U here. Each part says its name in the log first ("rwtouch: notification duo.fps.pages: posted"). Twice over, 75 s.
+/hakios/bin/rwtouch fold 0 wait 15 notify com.hakios.unlock wait 12 button home wait 5
+/hakios/bin/rwtouch notify duo.fps.pages swipe 0.5 0.15 0.5 0.85 300 wait 1.2 swipe 0.5 0.85 0.5 0.15 300 wait 1.2 swipe 0.5 0.15 0.5 0.85 300 wait 1.2 swipe 0.5 0.85 0.5 0.15 300 wait 1.2 swipe 0.5 0.15 0.5 0.85 300 wait 1.2 swipe 0.5 0.85 0.5 0.15 300 wait 2
+/hakios/bin/rwtouch notify duo.fps.settings open com.apple.Preferences wait 4 flick 0.85 0.75 0.25 0.75 200 wait 1.5 flick 0.25 0.75 0.85 0.75 200 wait 1.5 flick 0.85 0.75 0.25 0.75 200 wait 1.5 flick 0.25 0.75 0.85 0.75 200 wait 1.5 button home wait 3
+/hakios/bin/rwtouch notify duo.fps.notifications swipe 0.003 0.8 0.7 0.8 300 wait 2 button home wait 3
+/hakios/bin/rwtouch notify duo.fps.pages swipe 0.5 0.15 0.5 0.85 300 wait 1.2 swipe 0.5 0.85 0.5 0.15 300 wait 1.2 swipe 0.5 0.15 0.5 0.85 300 wait 1.2 swipe 0.5 0.85 0.5 0.15 300 wait 1.2 swipe 0.5 0.15 0.5 0.85 300 wait 1.2 swipe 0.5 0.85 0.5 0.15 300 wait 2
+/hakios/bin/rwtouch notify duo.fps.settings open com.apple.Preferences wait 4 flick 0.85 0.75 0.25 0.75 200 wait 1.5 flick 0.25 0.75 0.85 0.75 200 wait 1.5 flick 0.85 0.75 0.25 0.75 200 wait 1.5 flick 0.25 0.75 0.85 0.75 200 wait 1.5 button home wait 3
+/hakios/bin/rwtouch notify duo.fps.notifications swipe 0.003 0.8 0.7 0.8 300 wait 2 button home wait 3 notify duo.fps.end

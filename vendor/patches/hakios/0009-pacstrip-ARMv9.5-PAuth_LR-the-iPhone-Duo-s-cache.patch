@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: rvbcrs <11782065+rvbcrs@users.noreply.github.com>
 Date: Sat, 19 Dec 2026 22:19:26 +0100
-Subject: [PATCH 09/48] pacstrip: ARMv9.5 PAuth_LR (the iPhone Duo's cache)
+Subject: [PATCH 09/53] pacstrip: ARMv9.5 PAuth_LR (the iPhone Duo's cache)
 
 The iPhone19,4 dyld cache signs almost every return with PAuth_LR: in 27.2 24B91020,
 6.97 million RETA*SPPC and 14.2 million PAC*SPPC/AUT*SPPC words. A core without PAuth
