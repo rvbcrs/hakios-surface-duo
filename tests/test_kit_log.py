@@ -16,6 +16,8 @@ ssc: posture 2: 9
 CA::OGL::MetalContext and std::__1::vector 09:47:12.123
 spihid: serial engine at 0x9a000; reset gpio4
 net_test: en0: inet <address> netmask 255.255.255.0
+bt: the serial engine's protocol 2
+adsp: audio adsp: something
 hakios: the boot logo goes, 9 looks at the wallpaper after SpringBoard asked: it has its content
 '''
 PRIVATE = b'''lx: heard: channel  11 (2462 MHz)  -61 dBm  aa:bb:cc:dd:ee:ff  RSN, 3 times  "MyNetwork"
@@ -40,10 +42,14 @@ sim: ICCID 8931440400000012345
 sms: from +31612345678
 gnss: $GPGGA,094712.00,5222.2126,N,00453.7123,E,1,08
 mDNSResponder: Annas-iPhone.local.
+2026-12-28 09:47:12.123 bluetoothd[71:677] Device found: name 'Annas Headphones'
+bt: <#12 17 bytes: 04 3e 0f 02 01 00 00 ff ee dd cc bb aa 41 6e 6e 61
+logkeep| bt: ~#13 9 bytes: 04 0f 02 ff ee dd cc bb aa
+audioaccessoryd[90]: nearby 'Annas Headphones'
 '''
 SECRETS = (b'MyNetwork', b'aa:bb:cc', b'AA-BB-CC', b'aabbccddeeff', b'192.168.7.23', b'fe80::', b'1c2d', b'2001:db8', b'52.37',
            b'4.89', b'0123456789ABCDEF', b'F2LXK0ABCDEF', b'1a2b3c4d5e6f', b'490154203237518', GUID, b'someone@',
-           b'8931440400000012345', b'31612345678', b'5222.2126', b'Annas')
+           b'8931440400000012345', b'31612345678', b'5222.2126', b'Annas', b'ff ee dd', b'41 6e 6e')
 
 
 def test_nothing_private_is_left():

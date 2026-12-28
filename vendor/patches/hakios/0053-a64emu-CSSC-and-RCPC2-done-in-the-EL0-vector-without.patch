@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: rvbcrs <11782065+rvbcrs@users.noreply.github.com>
 Date: Sat, 26 Dec 2026 13:07:55 +0100
-Subject: [PATCH 53/53] a64emu: CSSC and RCPC2 done in the EL0 vector, without
+Subject: [PATCH 53/63] a64emu: CSSC and RCPC2 done in the EL0 vector, without
  saving the thread
 
 The iPhone Duo's iOS is built for a core with SMAX, CTZ, CNT, ABS (CSSC) and LDAPUR, STLUR (RCPC2). The shared cache

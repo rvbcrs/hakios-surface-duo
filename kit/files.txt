@@ -74,6 +74,7 @@ kit/prebuilt/obj/init = made
 kit/prebuilt/obj/libhakios-app.dylib = made
 kit/prebuilt/obj/libhakios-backlight.dylib = made
 kit/prebuilt/obj/libhakios-bluetool.dylib = made
+kit/prebuilt/obj/libhakios-bluetoothd.dylib = made
 kit/prebuilt/obj/libhakios-brightness.dylib = made
 kit/prebuilt/obj/libhakios-camapp.dylib = made
 kit/prebuilt/obj/libhakios-capture.dylib = made

@@ -1,0 +1,1501 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: rvbcrs <11782065+rvbcrs@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 19:06:19 +0100
+Subject: [PATCH 60/63] bt_wcn6750: a WCN3990 as the Surface Duo has it
+
+---
+ Documentation/bluetooth.md              |  35 +-
+ Documentation/drivers.md                |   2 +-
+ Documentation/features.md               |   1 +
+ Documentation/features.zh.md            |   1 +
+ MAINTAINERS                             |   3 +-
+ arch/arm64/boot/dts/_template/board.dts |   3 +-
+ drivers/board/Kconfig                   |   2 +-
+ drivers/board/board.h                   |   2 +
+ drivers/board/bt_wcn6750.c              | 416 +++++++++++++--------
+ drivers/board/bt_wcn6750_qca.h          |  32 +-
+ tools/boards.py                         |   3 +-
+ workbench/README.md                     |   1 +
+ workbench/bt_wcn3990_test.c             | 462 ++++++++++++++++++++++++
+ workbench/run.sh                        |   2 +-
+ 14 files changed, 800 insertions(+), 165 deletions(-)
+ create mode 100644 workbench/bt_wcn3990_test.c
+
+diff --git a/Documentation/bluetooth.md b/Documentation/bluetooth.md
+index 3deeba25..32e32e8b 100644
+--- a/Documentation/bluetooth.md
++++ b/Documentation/bluetooth.md
+@@ -202,7 +202,7 @@ between boots.
+ | `bt_baud=115200` | The UART left at the ROM's speed; by default it goes to 3.2 Mbit/s after the version (Linux's speed: the patch in 0.8 s, not 15). |
+ | `bt_nvm=N` | 1 (default) the NVM made fit; 2 the same with its deep sleep left; 0 no NVM. `bt_nvm_file=NAME`: another file of `fw/` in its place. For bisecting the NVM. |
+ | `bt_quirks=BITS` | What is answered or changed between `bluetoothd` and the controller (`board/bt_hci.h`). |
+-| `bt_trace=N` | The first N packets each way in the log: `>` to the controller, `<` from it, `=` answered here. |
++| `bt_trace=N` | The first N packets each way in the log: `>` to the controller, `<` from it, `=` answered here. Advertising reports are left out. |
+ 
+ `sysctl kern.hakios.bt_state`: 0 none, 1 coming up, 2 `bluetoothd`'s, 3 identified only, -1 failed.
+ 
+@@ -262,3 +262,36 @@ assertions.
+ 
+ `workbench/bt_wcn6750_test.c`: the version and segment answers as the phone sent them, the ELF patch's answers, the NVM made fit,
+ the vendor answers' lengths, the controller's log left out, the two queues.
++
++## A WCN3990 as the Surface Duo has it (the same driver)
++
++Board feature `bluetooth-wcn3990`, boot argument `bt=N` as above. `bt_wcn6750.c` keeps both wirings in one table
++(`wirings[]`); what differs for this older controller:
++
++- The UART is serial engine 13 (0xc8c000, pins 43-46, SPI 585). It has no enable pin: with its supplies on it is
++  switched by single bytes on its TX line, without flow control: 0xc0 at 2400 baud off, 0xfc at 115200 on.
++- `ldoa7`, `ldoc2`, `ldoc11` and the reference clock `rfclka2` are asked for on both of its halves' behalf (the Wi-Fi
++  driver asks for the same ones and leaves them on).
++- The answers to the version and the patch segments come as vendor events. There is no patch configuration before the
++  patch and no command that stops its log after it.
++- Its files are named by its ROM. The Surface Duo's chip is a WCN3998 (ROM 0x1001, SoC 0x40010224), whose files are
++  called "01" elsewhere; the phone's own Bluetooth partition has them as `crbtfw21.tlv` and `crnv21.bin`, and those are
++  taken when there are no "01" ones. The loader reads them from that partition when the payload's `firmware=` list names
++  them (`crbtfw*`, `crnv*`). The UART's speed is in the third byte of the NVM's tag 17.
++- The serial engine is not tried in loopback first: its test bytes come out on the TX pin, and the chip takes its speed
++  from the first bytes it hears once it has power. It took 115200 for 129600, and answered nothing until its power went.
++- Before and after the change to the fast speed all the chip has to say is heard out (the Command Complete after the
++  vendor event): with one still on its way as RFR goes up, the chip stays at the old speed.
++
++### bluetoothd on a system whose model has another Bluetooth chip
++
++`bluetoothd` picks the object that knows its controller by the phone's model. On the iPhone Duo's system (V68AP) no
++model it asks for matched and it ended at each start, reading through a null object. `libhakios-bluetoothd.dylib`
++(`darwin/userland/inject_bluetoothd.c`) answers yes for the iPhone 11 too, whose Broadcom controller is the one
++`bt_host.c` speaks for.
++
++`workbench/bt_wcn3990_test.c` runs the whole driver against models; the controller's follows the phone's log. On a
++Surface Duo (2026-12-27, iPhone Duo's iOS 27.2 24B91020, started from RAM): the patch and the NVM taken at 3.2 Mbit/s,
++`bluetoothd` connected and still running after a minute, LE advertising reports from devices around it, and Wi-Fi with
++an address at the same time. Settings' search found eight devices (six inquiries). A connection to a device, and sound
++over Bluetooth: not seen in a log yet.
+diff --git a/Documentation/drivers.md b/Documentation/drivers.md
+index 54b88364..614ceef9 100644
+--- a/Documentation/drivers.md
++++ b/Documentation/drivers.md
+@@ -175,7 +175,7 @@ driver's work (`cancel_work_sync`) as before.
+ | --- | --- | --- | --- |
+ | `bsd/dev/board/bt_uart.c` | Qualcomm Bluetooth power, H4 identification, and the controller's packets through the UART. | `bluetooth-wcn-uart` / `bt=-1`, `bt=1`, `bt=2` | data (`bluetooth { }`, `pins { }`, `clocks { }`, `rpmh { }`, `spmi { }`); shared SPMI v5/v6 |
+ | `bsd/dev/board/bt_host.c`, `bt_hci.h`, `iokit/Kernel/BoardBluetooth.cpp` | Darwin's side of Bluetooth: bluetoothd's service, nodes, Skywalk channel and kernel control; what is answered or changed between it and the controller. | `bt=2`, `bt_quirks=` | any controller a driver hands over (`include/board/bt.h`) |
+-| `bsd/dev/board/bt_wcn6750.c`, `board/bt_wcn6750_qca.h` | A WCN6750's Bluetooth wired as redwood has it (serial engine 7 of the first QUP, BT_EN on pin 85): power through RPMh, the UART at 3.2 Mbit/s, the phone's patch and NVM, Qualcomm's in-band sleep answered; the controller handed to Darwin. What ran on the phone; `bt_uart.c` takes the wiring from the board instead. | `bluetooth-wcn6750` / `bt=2` | parts |
++| `bsd/dev/board/bt_wcn6750.c`, `board/bt_wcn6750_qca.h` | A WCN6750's Bluetooth wired as redwood has it (serial engine 7 of the first QUP, BT_EN on pin 85): power through RPMh, the UART at 3.2 Mbit/s, the phone's patch and NVM, Qualcomm's in-band sleep answered; the controller handed to Darwin. Also a WCN3990 as the Surface Duo has it (serial engine 13, switched by pulses on its TX line). What ran on the phone; `bt_uart.c` takes the wiring from the board instead. | `bluetooth-wcn6750`, `bluetooth-wcn3990` / `bt=2` | parts |
+ | `bsd/dev/board/hid.c`, `iokit/Kernel/MiniIOHIDResource.cpp` | The HID devices programs make through IOHIDUserDevice (bluetoothd's, for a keyboard or a game controller), to `/dev/hakios-hid` for backboardd. | — | any |
+ | `bsd/dev/board/wifi.c`, `board/wlfw.c` | A WCN6750 on the SoC's Wi-Fi DSP: firmware load, bring-up. | `wifi-wcn6750` / `wifi=1` | part; the DSP's memory, the radio's pins and its supplies' names are data (`wifi { }`) |
+ | `bsd/dev/board/wifi.c`, `board/wlfw.c`, `board/mpss.c` | A WCN3990, whose firmware the modem runs. | `wifi-wcn3990` / `wifi=1` with `modem=1` | part; the same section, `radio-model = <2>` |
+diff --git a/Documentation/features.md b/Documentation/features.md
+index 5a57b54a..8c2dc010 100644
+--- a/Documentation/features.md
++++ b/Documentation/features.md
+@@ -39,6 +39,7 @@ the two the same. What each key means is in `arch/arm64/boot/dts/_template/soc.d
+ | `modem-sm8150` | `rpmh { }` | nothing | `modem_step=N; modem=1` |
+ | `wifi-wcn3990` | `rpmh { }`; `smmu { }`: `wifi-stream` | `wifi { }`: `radio-model`, `dsp-memory`, `dsp-memory-size` | `wifi=1 with modem=1` |
+ | `slpi-sm8150` | `rpmh { }`; `ipc { }`: `apcs` | `adsp { }`: `firmware`, `memory`, `memory-size` | `adsp_step=N; adsp=1 with sensors=2: the posture of a phone that folds; sensors=1: every sensor` |
++| `bluetooth-wcn3990` | `pins { }`; `clocks { }`; `rpmh { }` | nothing | `bt=-1 looks; bt=1 identifies the controller; bt=2 is Bluetooth for Darwin` |
+ 
+ The brightness (`backlight { }`), the thermal floors (`thermal { }`), the PMIC's clock (`rtc { }`, which
+ needs `spmi { }` in the SoC file) and the partition that may be written (`storage { }`) are not
+diff --git a/Documentation/features.zh.md b/Documentation/features.zh.md
+index b4ba03e5..47e88199 100644
+--- a/Documentation/features.zh.md
++++ b/Documentation/features.zh.md
+@@ -34,6 +34,7 @@ section 时，`tools/boards.py check` 拒绝它；`tools/boards.py status NAME`
+ | `imu-bmi160` | `pins { }` | `imu { }`：`sda`、`scl`、`interrupt`、`address`、`full-scale`、`mount` | `sensors=1` 只观察；`sensors=2` 跟随屏幕方向 |
+ | `touch-ft5x06` | `pins { }` | `touch-i2c { }`：`sda`、`scl`、`interrupt`、`reset`、`address`、`contacts`、`coordinates` | `touchscreen=-1` 只观察；`touchscreen=1` |
+ | `bluetooth-wcn6750` | `pins { }`；`clocks { }`；`rpmh { }` | `bt-wcn6750 { }`：`serial-engine`、`wrapper` | `bt=-1` 只观察；`bt=1` 识别控制器；`bt=2` 是给 Darwin 用的蓝牙 |
++| `bluetooth-wcn3990` | `pins { }`；`clocks { }`；`rpmh { }` | 无 | `bt=-1` 只观察；`bt=1` 识别控制器；`bt=2` 是给 Darwin 用的蓝牙 |
+ 
+ 亮度（`backlight { }`）、温度下限（`thermal { }`）、PMIC 的时钟（`rtc { }`，需要 SoC 文件中有 `spmi { }`）以及
+ 允许写入的分区（`storage { }`）不是功能：板子给出相应的 section 就拥有它们。`display-scan` 也跟随视频模式面板的
+diff --git a/MAINTAINERS b/MAINTAINERS
+index 8f441d21..77be5cad 100644
+--- a/MAINTAINERS
++++ b/MAINTAINERS
+@@ -83,9 +83,10 @@ T:	workbench/bt_qca_test.c
+ T:	workbench/bt_queue_test.c
+ T:	workbench/bt_host_test.c
+ T:	workbench/bt_wcn6750_test.c
++T:	workbench/bt_wcn3990_test.c
+ D:	Documentation/bluetooth.md
+ D:	Documentation/drivers.md
+-K:	bluetooth-wcn-uart, bluetooth-wcn6750; bt=, bt_fw=, bt_quirks=, bt_baud=, bt_nvm=, bt_nvm_file=
++K:	bluetooth-wcn-uart, bluetooth-wcn6750, bluetooth-wcn3990; bt=, bt_fw=, bt_quirks=, bt_baud=, bt_nvm=, bt_nvm_file=
+ 
+ BOARDS AND DEVICE PACKAGES
+ F:	arch/arm64/boot/dts/
+diff --git a/arch/arm64/boot/dts/_template/board.dts b/arch/arm64/boot/dts/_template/board.dts
+index b257757a..6677fc63 100644
+--- a/arch/arm64/boot/dts/_template/board.dts
++++ b/arch/arm64/boot/dts/_template/board.dts
+@@ -28,7 +28,8 @@
+ 	// and these, each a driver of one part wired the way one phone has it -- list one only if your phone
+ 	// has that part on the same pins and bus (drivers/board/board.h, Documentation/drivers.md):
+ 	// touch-goodix, touch-ft3658u, touch-ft5x06, touch-spi-hid, speaker-aw88261, haptic-aw86927, imu-lsm6dso, imu-bmi160, torch-pm8350c,
+-	// camera-sm7325, wifi-wcn6750, wifi-wcn3990, mic-wcd938x, modem-sm7325, modem-sm8150, bluetooth-wcn-uart, bluetooth-wcn6750
++	// camera-sm7325, wifi-wcn6750, wifi-wcn3990, mic-wcd938x, modem-sm7325, modem-sm8150, bluetooth-wcn-uart, bluetooth-wcn6750,
++	// bluetooth-wcn3990
+ 	// Documentation/features.md has what each needs written down first; tools/boards.py status NAME says it for
+ 	// this board.
+ 	features = <>;
+diff --git a/drivers/board/Kconfig b/drivers/board/Kconfig
+index e4c2c21e..591e786e 100644
+--- a/drivers/board/Kconfig
++++ b/drivers/board/Kconfig
+@@ -320,7 +320,7 @@ config BT_WCN6750
+ 	help
+ 	  The WCN6750 on serial engine 7 of the first QUP, its enable on pin 85: powered through RPMh, given the phone's
+ 	  patch and NVM at 3.2 Mbit/s, its in-band sleep answered, then handed to bluetoothd (board/bt_wcn6750.c,
+-	  board/bt_host.c, the board's "bluetooth-wcn6750", bt=). What ran on the phone; bt_uart.c takes the wiring from
++	  board/bt_host.c, the board's "bluetooth-wcn6750" or "bluetooth-wcn3990", bt=). What ran on the phone; bt_uart.c takes the wiring from
+ 	  the board instead.
+ 
+ endmenu
+diff --git a/drivers/board/board.h b/drivers/board/board.h
+index 99df8478..e1df9596 100644
+--- a/drivers/board/board.h
++++ b/drivers/board/board.h
+@@ -78,6 +78,8 @@ enum {
+ 	HAKIOS_HAS_SLPI_SM8150     = 1u << 27,  /* an SM8150's sensor DSP, with Qualcomm's sensor hub on it (board/adsp.c with the
+ 	                                         * SLPI's numbers, board/fastrpc.c, board/ssc.c); not beside "adsp": the driver
+ 	                                         * runs one DSP */
++	HAKIOS_HAS_BLUETOOTH_WCN3990 = 1u << 28, /* a WCN3990's Bluetooth as the Surface Duo has it: serial engine 13, no enable
++	                                         * pin, switched by pulses on its TX line (board/bt_wcn6750.c, board/bt_host.c) */
+ 	HAKIOS_HAS_CPUFREQ_SCMI = 1u << 16,     /* CPU performance queries via SCMI */
+ };
+ 
+diff --git a/drivers/board/bt_wcn6750.c b/drivers/board/bt_wcn6750.c
+index ca7d950c..d6d1a569 100644
+--- a/drivers/board/bt_wcn6750.c
++++ b/drivers/board/bt_wcn6750.c
+@@ -28,6 +28,15 @@
+  * end; 2 does all of it and hands the controller to Darwin. bt_fw=0 hands it over as its ROM runs, without the
+  * firmware.
+  *
++ * The Surface Duo's WCN3990 (the board's feature "bluetooth-wcn3990") is the same driver with other wiring and the
++ * older chip's ways (struct wiring below; hci_qca.c and btqca.c for the WCN3990):
++ *   the UART        serial engine 13, the third QUP's (0xc8c000), pins 43 CTS, 44 RFR, 45 TX, 46 RX, SPI 585
++ *   its power       no enable pin: once its supplies are on (the Wi-Fi radio's too, the same chip) a circuit on the TX
++ *                   line takes single bytes for the switch, 0xc0 at 2400 baud off, 0xfc at 115200 on, 100 ms after which
++ *                   it listens
++ *   its firmware    crbtfw21.tlv and crnv21.bin of the phone's Bluetooth partition; no patch configuration before and no
++ *                   logging command after; its answers are vendor events (board/bt_wcn6750_qca.h)
++ *
+  * Registers: Linux's drivers/tty/serial/qcom_geni_serial.c, drivers/soc/qcom/qcom-geni-se.c and
+  * drivers/pinctrl/qcom/pinctrl-msm.c. After board/bt_uart.c, which is written for a controller whose enable is a PMIC's
+  * GPIO and takes its wiring from the board; this one has the WCN6750's as redwood has it (the board's feature
+@@ -76,33 +85,72 @@ extern const uint8_t *hakios_image_file(const char *dir, const char *name, uint6
+ #define SE_SIZE                 0x4000UL
+ #define QUP_SIZE                0x2000UL
+ #define GCC_SIZE                0x1f0000UL
+-#define TLMM_SIZE               0x100000UL
+ #define CMD_DB_SIZE             0x20000UL
+ #define RSC_SIZE                0x10000UL
+-#define UART_INTID              (32 + 608)      /* dt: interrupts-extended <&intc GIC_SPI 608 IRQ_TYPE_LEVEL_HIGH> */
+-
+-#define PIN_CTS                 28
+-#define PIN_RFR                 29
+-#define PIN_TX                  30
+-#define PIN_RX                  31
+-#define PIN_FUNCTION_UART       1               /* "qup07" on gpio28..31 (pinctrl-sc7280.c) */
+-#define PIN_BT_EN               85
+-#define PIN_SW_CTRL             86
+-
+-/* the global clock controller (gcc-sc7280.c) */
+-#define GCC_VOTE                0x52008         /* the application processor's branch votes */
+-#define VOTE_QUP0_M_AHB         (1u << 6)
+-#define VOTE_QUP0_S_AHB         (1u << 7)
+-#define VOTE_QUP0_CORE          (1u << 8)
+-#define VOTE_QUP0_CORE_2X       (1u << 9)
+-#define VOTE_QUP0_SE7           (1u << 17)
+-#define VOTES                   (VOTE_QUP0_M_AHB | VOTE_QUP0_S_AHB | VOTE_QUP0_CORE | VOTE_QUP0_CORE_2X | VOTE_QUP0_SE7)
+-#define CBCR_M_AHB              0x17004         /* bit 31: the clock is off */
+-#define CBCR_S_AHB              0x17008
+-#define CBCR_CORE               0x23000
+-#define CBCR_CORE_2X            0x23008
+-#define CBCR_SE7                0x1785c
+-#define RCG_SE7                 0x17860         /* its command register; then cfg, m, n, d */
++
++struct supply {
++	const char *name;               /* in the command database */
++	uint32_t millivolts;            /* 0: a clock, only enabled */
++	bool ldo;
++	const char *what;
++};
++
++/* How a phone has its controller wired, and what of the protocol is the chip's */
++static const struct wiring {
++	const char *name;
++	uint32_t serial_engine, wrapper;        /* 0: the board's bt-wcn6750 { } says */
++	uint32_t intid;                         /* the UART's interrupt */
++	uint8_t cts, rfr, tx, rx, function;     /* its pins, and their function that is the UART */
++	uint8_t bt_en, sw_ctrl;                 /* the controller's enable, and its answer; not there: PULSED */
++	/* the global clock controller: the application processor's branch votes, the engine's and its wrapper's among them; the
++	 * branches (bit 31: the clock is off), the engine's rate (its command register; then cfg, m, n, d) */
++	uint32_t vote_register, votes, m_ahb, s_ahb, se_clock, rcg;
++	const char *patch, *patch_else, *nvm, *nvm_else;        /* the firmware's names, the ROM version's two digits in them */
++	bool wcn3990;                           /* the older chip: switched by pulses on TX, no patch configuration, no logging command */
++	struct supply supply[6];
++} wirings[] = {
++	{
++		.name = "the WCN6750's Bluetooth",
++		.intid = 32 + 608,              /* dt: interrupts-extended <&intc GIC_SPI 608 IRQ_TYPE_LEVEL_HIGH> */
++		.cts = 28, .rfr = 29, .tx = 30, .rx = 31,
++		.function = 1,                  /* "qup07" on gpio28..31 (pinctrl-sc7280.c) */
++		.bt_en = 85, .sw_ctrl = 86,
++		/* gcc-sc7280.c: the wrapper's M and S AHB, core and core 2x, the engine's */
++		.vote_register = 0x52008, .votes = 1u << 6 | 1u << 7 | 1u << 8 | 1u << 9 | 1u << 17,
++		.m_ahb = 0x17004, .s_ahb = 0x17008, .se_clock = 0x1785c, .rcg = 0x17860,
++		.patch = "msbtfw%02x.mbn", .patch_else = "msbtfw%02x.tlv", .nvm = "msnv%02x.bin", .nvm_else = "msnv%02x.bin",
++		.supply = {
++			{ "ldob19", 1800, true, "vdd-io (PM7325 L19)" },
++			{ "smpb7", 824, false, "vdd-aon, -dig, -rfacmn, -rfa-0p8 (PM7325 S7)" },
++			{ "smpb1", 1872, false, "vdd-rfa1 (PM7325 S1)" },
++			{ "smpb8", 1256, false, "vdd-rfa2 (PM7325 S8)" },
++			{ "smpc1", 2200, false, "vdd-ipa-2p2 (PM8350C S1)" },
++			{ "ldoc11", 2800, true, "vdd-asd (PM8350C L11)" },
++		},
++	}, {
++		/* ponytail: the Duo's wiring here, as redwood's is; a board { } section once another phone has the chip */
++		.name = "the WCN3990's Bluetooth",
++		.serial_engine = 0x00c8c000, .wrapper = 0x00cc0000,     /* dt: qupv3_se13_4uart, qupv3_2 */
++		.intid = 32 + 585,                                      /* dt: <0 0x249 0> */
++		.cts = 43, .rfr = 44, .tx = 45, .rx = 46,
++		.function = 1,                  /* "qup13" on gpio43..46 (pinctrl-sm8150.c) */
++		/* gcc-sm8150.c: the third wrapper's S and M AHB (its core clocks are not the GCC's to vote for), its engine 3 */
++		.vote_register = 0x52014, .votes = 1u << 1 | 1u << 2 | 1u << 7,
++		.m_ahb = 0x1e004, .s_ahb = 0x1e008, .se_clock = 0x1e4d4, .rcg = 0x1e4d8,
++		.patch = "crbtfw%02x.tlv", .patch_else = "crbtfw21.tlv", .nvm = "crnv%02x.bin", .nvm_else = "crnv21.bin",
++		/* (the Duo's is a WCN3998, ROM 0x1001: linux-firmware has its files as "01", the phone's Android as "21") */
++		.wcn3990 = true,
++		/* (the voltages the Wi-Fi driver asks of the same regulators, board/wifi.c wcn3990_power(): one votes over the other) */
++		.supply = {
++			{ "ldoa7", 1800, true, "vdd-core (PM8150 L7)" },
++			{ "ldoc2", 1304, true, "vdd-pa (PM8150L L2)" },
++			{ "ldoc11", 3104, true, "vdd-ldo (PM8150L L11)" },
++			{ "rfclka2", 0, false, "the reference clock (rf_clk2)" },
++		},
++	},
++};
++static const struct wiring *w = &wirings[0];
++
+ #define RCG_CMD                 0x00            /* bit 0: take the new configuration */
+ #define RCG_CFG                 0x04            /* [4:0] 2*divider-1, [10:8] source, [13:12] mode */
+ #define RCG_M                   0x08
+@@ -142,6 +190,8 @@ extern const uint8_t *hakios_image_file(const char *dir, const char *name, uint6
+ #define SE_UART_TX_PARITY_CFG   0x2a4
+ #define SE_UART_RX_PARITY_CFG   0x2a8
+ #define SE_UART_MANUAL_RFR      0x2ac
++#define SE_MANUAL_RFR_EN        (1u << 31)      /* (of it: the host's line is this register's, not the FIFO's) */
++#define SE_RFR_NOT_READY        (1u << 1)
+ #define SE_GENI_M_CMD0          0x600
+ #define SE_GENI_M_CMD_CTRL      0x604           /* bit 2 cancel, bit 1 abort */
+ #define SE_GENI_M_IRQ_STATUS    0x610
+@@ -198,20 +248,7 @@ extern const uint8_t *hakios_image_file(const char *dir, const char *name, uint6
+ #define VRM_MODE                8
+ #define VRM_MODE_LDO_HPM        7
+ 
+-static const struct supply {
+-	const char *name;               /* in the command database */
+-	uint32_t millivolts;
+-	bool ldo;
+-	const char *what;
+-} supplies[] = {
+-	{ "ldob19", 1800, true, "vdd-io (PM7325 L19)" },
+-	{ "smpb7", 824, false, "vdd-aon, -dig, -rfacmn, -rfa-0p8 (PM7325 S7)" },
+-	{ "smpb1", 1872, false, "vdd-rfa1 (PM7325 S1)" },
+-	{ "smpb8", 1256, false, "vdd-rfa2 (PM7325 S8)" },
+-	{ "smpc1", 2200, false, "vdd-ipa-2p2 (PM8350C S1)" },
+-	{ "ldoc11", 2800, true, "vdd-asd (PM8350C L11)" },
+-};
+-#define SUPPLIES                (sizeof(supplies) / sizeof(supplies[0]))
++#define SUPPLIES                (sizeof(w->supply) / sizeof(w->supply[0]))        /* at most: the last has a name */
+ 
+ static vm_offset_t se, qup, gcc, tlmm, cmd_db, rsc;
+ static int level;                       /* bt= */
+@@ -227,7 +264,7 @@ SYSCTL_DECL(_kern_hakios);
+ SYSCTL_INT(_kern_hakios, OID_AUTO, bt_state, CTLFLAG_RD | CTLFLAG_LOCKED, &bt_state, 0,
+     "the Bluetooth controller: 0 none, 1 coming up, 2 Darwin's, 3 identified only, -1 failed");
+ static bool leaving;                    /* on the way back to the loader: no sleeping, no locks */
+-static bool en_changed, pins_changed, uart_changed, rcg_changed;
++static bool powered, pins_changed, uart_changed, rcg_changed;
+ static uint32_t saved_pins[6], saved_rcg[5], saved_clk_sel;
+ static struct hakios_cc gcc_cc = { .name = "gcc" };
+ static struct hakios_cc_journal gcc_votes;      /* the votes clocks_on() added: dropped at cleanup */
+@@ -237,7 +274,7 @@ static bool dfs;
+ 
+ #define SE(r)                   (se + (r))
+ #define GCC(r)                  (gcc + (r))
+-#define RCG(r)                  (gcc + RCG_SE7 + (r))
++#define RCG(r)                  (gcc + w->rcg + (r))
+ 
+ /* time.h's sleep_ms(), but on the way back to the loader a wait that does not sleep (as fts_sleep_ms()) */
+ static char sleep_event;
+@@ -252,33 +289,20 @@ bt_sleep_ms(uint32_t ms)
+ 	thread_block(THREAD_CONTINUE_NULL);
+ }
+ 
+-/* ---- pins (TLMM, pinctrl-msm.c) ------------------------------------------------------------------------------- */
++/* ---- pins (TLMM) --------------------------------------------------------------------------------------------- */
+ 
+-#define GPIO_CFG(n)             (tlmm + 0x1000UL * (n))         /* [1:0] pull, [5:2] function, [8:6] drive, [9] output */
+-#define GPIO_IO(n)              (tlmm + 0x1000UL * (n) + 4)     /* bit 0 in, bit 1 out */
+-#define PULL_NONE               0
+-#define PULL_DOWN               1
+-#define PULL_UP                 3
++#define HAKIOS_TLMM             tlmm
++#include "tlmm.h"
+ 
+-static void
+-gpio_configure(unsigned pin, unsigned function, unsigned pull, unsigned ma, bool output)
+-{
+-	wr(GPIO_CFG(pin), pull | function << 2 | (ma / 2 - 1) << 6 | (output ? 1u << 9 : 0));
+-}
+-
+-static void
+-gpio_set(unsigned pin, bool high)
++/* the UART's four, then the enable and the controller's answer, where it has them */
++static unsigned
++pin(unsigned i)
+ {
+-	wr(GPIO_IO(pin), high ? 2 : 0);
+-}
++	const uint8_t pins[6] = { w->cts, w->rfr, w->tx, w->rx, w->bt_en, w->sw_ctrl };
+ 
+-static bool
+-gpio_get(unsigned pin)
+-{
+-	return rd(GPIO_IO(pin)) & 1;
++	return pins[i];
+ }
+-
+-static const unsigned pins[6] = { PIN_CTS, PIN_RFR, PIN_TX, PIN_RX, PIN_BT_EN, PIN_SW_CTRL };
++#define PINS_KNOWN              (w->wcn3990 ? 4u : 6u)
+ 
+ /* ---- the supplies (RPMh) ------------------------------------------------------------------------------------ */
+ 
+@@ -387,11 +411,11 @@ supplies_known(uint32_t addresses[SUPPLIES])
+ {
+ 	bool all = true;
+ 
+-	for (unsigned i = 0; i < SUPPLIES; i++) {
+-		addresses[i] = rpmh_address(supplies[i].name);
+-		say("bt: supply %s, %s: RPMh %#x\n", supplies[i].name, supplies[i].what, addresses[i]);
++	for (unsigned i = 0; i < SUPPLIES && w->supply[i].name != NULL; i++) {
++		addresses[i] = rpmh_address(w->supply[i].name);
++		say("bt: supply %s, %s: RPMh %#x\n", w->supply[i].name, w->supply[i].what, addresses[i]);
+ 		if (addresses[i] == 0 || (addresses[i] >> 16 & 0xf) != 4) {
+-			say("bt: %s is no regulator RPMh knows\n", supplies[i].name);
++			say("bt: %s is no regulator RPMh knows\n", w->supply[i].name);
+ 			all = false;
+ 		}
+ 	}
+@@ -401,16 +425,19 @@ supplies_known(uint32_t addresses[SUPPLIES])
+ static bool
+ supplies_on(const uint32_t addresses[SUPPLIES])
+ {
+-	for (unsigned i = 0; i < SUPPLIES; i++) {
+-		uint32_t address[3] = { addresses[i] + VRM_VOLTAGE, addresses[i] + VRM_ENABLE, addresses[i] + VRM_MODE };
+-		uint32_t data[3] = { supplies[i].millivolts, 1, VRM_MODE_LDO_HPM };
++	unsigned on = 0;
++
++	for (; on < SUPPLIES && w->supply[on].name != NULL; on++) {
++		uint32_t address[3] = { addresses[on] + VRM_VOLTAGE, addresses[on] + VRM_ENABLE, addresses[on] + VRM_MODE };
++		uint32_t data[3] = { w->supply[on].millivolts, 1, VRM_MODE_LDO_HPM };
++		unsigned clock = w->supply[on].millivolts == 0;         /* (a clock: enabled, and nothing else) */
+ 
+-		if (!rpmh_write(address, data, supplies[i].ldo ? 3 : 2)) {
+-			say("bt: supply %s not switched on\n", supplies[i].name);
++		if (!rpmh_write(address + clock, data + clock, w->supply[on].ldo ? 3 : 2 - clock)) {
++			say("bt: supply %s not switched on\n", w->supply[on].name);
+ 			return false;
+ 		}
+ 	}
+-	say("bt: supplies on (%u)\n", (unsigned)SUPPLIES);
++	say("bt: supplies on (%u)\n", on);
+ 	return true;
+ }
+ 
+@@ -471,9 +498,8 @@ wait_clear(vm_offset_t address, uint32_t mask, unsigned tries)
+ static void
+ clocks_say(bool all)
+ {
+-	say("bt: GCC votes %#x (ours %#x); M AHB %#x, S AHB %#x, core %#x, core 2x %#x, SE7 %#x; RCG cmd %#x cfg %#x m %#x n %#x, "
+-	    "DFSR %#x\n", rd(GCC(GCC_VOTE)), VOTES, rd(GCC(CBCR_M_AHB)), rd(GCC(CBCR_S_AHB)), rd(GCC(CBCR_CORE)), rd(GCC(CBCR_CORE_2X)),
+-	    rd(GCC(CBCR_SE7)), rd(RCG(RCG_CMD)), rd(RCG(RCG_CFG)), rd(RCG(RCG_M)), rd(RCG(RCG_N)), rd(RCG(RCG_DFSR)));
++	say("bt: GCC votes %#x (ours %#x); M AHB %#x, S AHB %#x, the engine %#x; RCG cmd %#x cfg %#x m %#x n %#x, DFSR %#x\n",
++	    rd(GCC(w->vote_register)), w->votes, rd(GCC(w->m_ahb)), rd(GCC(w->s_ahb)), rd(GCC(w->se_clock)), rd(RCG(RCG_CMD)), rd(RCG(RCG_CFG)), rd(RCG(RCG_M)), rd(RCG(RCG_N)), rd(RCG(RCG_DFSR)));
+ 	if (all && (rd(RCG(RCG_DFSR)) & 1)) {
+ 		for (uint32_t l = 0; l < 8; l++) {
+ 			say("bt: preset rate %u: %u Hz (cfg %#x m %#x n %#x)\n", l, rcg_rate(rd(RCG(RCG_PERF_CFG(l))), rd(RCG(RCG_PERF_M(l))),
+@@ -498,6 +524,8 @@ rcg_set_for(uint32_t rate)
+ 	uint32_t m, n;
+ 
+ 	switch (rate * sampling) {
++	case 2400u * 16:                /* (the off pulse of a WCN3990: a larger divider of the same) */
++	case 2400u * 32:
+ 	case 115200u * 16:
+ 	case 115200u * 32:
+ 		m = 384, n = 15625;
+@@ -558,8 +586,8 @@ clocks_on(void)
+ 	uint32_t want = baud * sampling;
+ 
+ 	gcc_cc.base = gcc;
+-	(void)hakios_cc_votes_on(&gcc_votes, &gcc_cc, GCC_VOTE, VOTES, "qup0");
+-	if (!branch_on(GCC(CBCR_M_AHB), 1000) || !branch_on(GCC(CBCR_S_AHB), 1000)) {
++	(void)hakios_cc_votes_on(&gcc_votes, &gcc_cc, w->vote_register, w->votes, "qup");
++	if (!branch_on(GCC(w->m_ahb), 1000) || !branch_on(GCC(w->s_ahb), 1000)) {
+ 		say("bt: the wrapper's AHB clocks stay off\n");
+ 		clocks_say(false);
+ 		return false;
+@@ -579,7 +607,7 @@ clocks_on(void)
+ 			return false;
+ 		}
+ 	}
+-	if (!branch_on(GCC(CBCR_SE7), 1000)) {
++	if (!branch_on(GCC(w->se_clock), 1000)) {
+ 		say("bt: the engine's clock stays off\n");
+ 		clocks_say(false);
+ 		return false;
+@@ -599,11 +627,11 @@ engine_ready(void)
+ 
+ 	say("bt: GENI_FW_REVISION_RO %#x (protocol %u), the wrapper's version %#x\n", revision, (revision >> 8) & 0xff, rd(qup + QUP_HW_VER));
+ 	if (((revision >> 8) & 0xff) != 2) {
+-		say("bt: serial engine 7 runs no UART (protocol 2): left alone\n");
++		say("bt: the serial engine runs no UART (protocol 2): left alone\n");
+ 		return false;
+ 	}
+ 	if ((rd(SE(SE_GENI_STATUS)) & 0x1001) || (rd(SE(GENI_IF_DISABLE_RO)) & 1)) {
+-		say("bt: serial engine 7 is busy or its FIFO interface is off: left alone\n");
++		say("bt: the serial engine is busy or its FIFO interface is off: left alone\n");
+ 		return false;
+ 	}
+ 	return true;
+@@ -619,10 +647,10 @@ uart_init(bool flow)
+ 		say("bt: unexpected FIFOs %#x %#x\n", rd(SE(SE_HW_PARAM_0)), rd(SE(SE_HW_PARAM_1)));
+ 		return false;
+ 	}
+-	gpio_configure(PIN_CTS, PIN_FUNCTION_UART, PULL_NONE, 2, false);         /* dt: qupv3_se7_ctsrx, _rts, _tx */
+-	gpio_configure(PIN_RFR, PIN_FUNCTION_UART, PULL_DOWN, 2, false);
+-	gpio_configure(PIN_TX, PIN_FUNCTION_UART, PULL_UP, 2, false);
+-	gpio_configure(PIN_RX, PIN_FUNCTION_UART, PULL_NONE, 2, false);
++	gpio_configure(w->cts, w->function, PULL_NONE, 2, false);       /* dt: qupv3_se7_ctsrx, _rts, _tx; se13's the same */
++	gpio_configure(w->rfr, w->function, PULL_DOWN, 2, false);
++	gpio_configure(w->tx, w->function, PULL_UP, 2, false);
++	gpio_configure(w->rx, w->function, PULL_NONE, 2, false);
+ 	pins_changed = true;
+ 	uart_changed = true;
+ 	saved_clk_sel = rd(SE(SE_GENI_CLK_SEL));
+@@ -672,9 +700,9 @@ uart_init(bool flow)
+ static void
+ uart_say(const char *when)
+ {
+-	say("bt: %s: M_IRQ %#x S_IRQ %#x TX FIFO %#x RX FIFO %#x status %#x; lines CTS %u RFR %u TX %u RX %u; SW_CTRL %u\n", when,
++	say("bt: %s: M_IRQ %#x S_IRQ %#x TX FIFO %#x RX FIFO %#x status %#x; lines CTS %u RFR %u TX %u RX %u\n", when,
+ 	    rd(SE(SE_GENI_M_IRQ_STATUS)), rd(SE(SE_GENI_S_IRQ_STATUS)), rd(SE(SE_GENI_TX_FIFO_STATUS)), rd(SE(SE_GENI_RX_FIFO_STATUS)),
+-	    rd(SE(SE_GENI_STATUS)), gpio_get(PIN_CTS), gpio_get(PIN_RFR), gpio_get(PIN_TX), gpio_get(PIN_RX), gpio_get(PIN_SW_CTRL));
++	    rd(SE(SE_GENI_STATUS)), gpio_get(w->cts), gpio_get(w->rfr), gpio_get(w->tx), gpio_get(w->rx));
+ }
+ 
+ /* A transmit that went wrong part way: the command cancelled (aborted if it will not be), the engine at rest after */
+@@ -712,7 +740,7 @@ transmit(const uint8_t *bytes, unsigned length)
+ 		}
+ 		for (unsigned tries = 0; (rd(SE(SE_GENI_TX_FIFO_STATUS)) & 0xfffffff) >= depth; tries++) {
+ 			if (tries >= 2000) {
+-				say("bt: the TX FIFO stays full (CTS %u)\n", gpio_get(PIN_CTS));
++				say("bt: the TX FIFO stays full (CTS %u)\n", gpio_get(w->cts));
+ 				return transmit_failed();
+ 			}
+ 			sleep_us(100);
+@@ -733,7 +761,7 @@ transmit(const uint8_t *bytes, unsigned length)
+ 		}
+ 		sleep_us(100);
+ 	}
+-	say("bt: TX not done (CTS %u)\n", gpio_get(PIN_CTS));
++	say("bt: TX not done (CTS %u)\n", gpio_get(w->cts));
+ 	return transmit_failed();
+ }
+ 
+@@ -784,7 +812,7 @@ rx_wait(uint64_t deadline, bool first)
+ 	wr(SE(SE_GENI_M_IRQ_CLEAR), 0xffffffff);
+ 	nanoseconds_to_absolutetime((deadline - now) * 1000, &at);
+ 	assert_wait_deadline((event_t)&rx_event, THREAD_UNINT, mach_absolute_time() + at);
+-	gic_v3_spi_unmask(UART_INTID);
++	gic_v3_spi_unmask(w->intid);
+ 	if (rx_waiting() || (first && kicked)) {
+ 		clear_wait(current_thread(), THREAD_AWAKENED);
+ 		return;
+@@ -1025,42 +1053,96 @@ answers_logging(const uint8_t *event, unsigned n, __unused void *context)
+  * changes so that nothing comes at the old one, the command sent whole and 10 ms given, then the engine's clock and
+  * divider for the new speed; the version asked again at it. The NVM is then given the same speed (tag 17).
+  */
+-#define SE_MANUAL_RFR_EN        (1u << 31)
+-#define SE_RFR_NOT_READY        (1u << 1)
+ 
+ static bool answers_version(const uint8_t *event, unsigned n, void *context);
+ static bool command(const uint8_t *h4, unsigned length, bool (*answers)(const uint8_t *event, unsigned n, void *context),
+     void *context, unsigned wait_ms, bool said);
+ 
++/* the engine's clock and divider for RATE */
++static bool
++uart_speed(uint32_t rate)
++{
++	uint32_t divider;
++
++	if (!(dfs ? preset_for(rate) : rcg_set_for(rate))) {
++		return false;
++	}
++	baud = rate;
++	divider = source_hz / (rate * sampling);
++	wr(SE(SE_GENI_CLK_SEL), clock_select & 7);
++	wr(SE(GENI_SER_M_CLK_CFG), divider << 4 | 1);
++	wr(SE(GENI_SER_S_CLK_CFG), divider << 4 | 1);
++	return true;
++}
++
++/* A WCN3990's switch: one byte at the speed that makes it the pulse its circuit on the TX line knows, both sides' flow
++ * control left out of it (hci_qca.c, qca_send_power_pulse) */
++#define PULSE_OFF               0xc0            /* at 2400 baud */
++#define PULSE_ON                0xfc            /* at 115200 */
++
++static bool
++power_pulse(uint8_t pulse, uint32_t rate)
++{
++	bool sent;
++
++	wr(SE(SE_UART_TX_TRANS_CFG), 2);
++	wr(SE(SE_UART_MANUAL_RFR), SE_MANUAL_RFR_EN | SE_RFR_NOT_READY);
++	sent = uart_speed(rate) && transmit(&pulse, 1);
++	bt_sleep_ms(pulse == PULSE_ON ? 100 : 10);
++	wr(SE(SE_UART_MANUAL_RFR), 0);
++	wr(SE(SE_UART_TX_TRANS_CFG), 0);
++	say("bt: the pulse %#x at %u baud%s\n", pulse, rate, sent ? "" : " did not go out");
++	return sent;
++}
++
++/*
++ * A WCN3990 ends what it says to a vendor command with a Command Complete (of opcode 0), after the event that is the
++ * answer: true once that came, within MS. The Surface Duo's stayed where it was when told a new speed while the host
++ * was no longer ready for that last word (2026-12-27).
++ */
++static bool
++hear_out(unsigned ms)
++{
++	uint8_t event[258];
++	uint64_t deadline = now_us() + ms * 1000ull;
++	int length;
++
++	do {
++		length = receive_event(event, deadline, false);
++	} while (length > 0 && event[1] != 0x0e);
++	return length > 0;
++}
++
+ static bool
+ speed_up(uint32_t rate)
+ {
+ 	static const uint8_t getver[] = { 1, 0x00, 0xfc, 1, BT_QCA_VERSION_REQUEST };
+ 	uint8_t speed[5] = { 1, (uint8_t)BT_QCA_BAUD_OPCODE, (uint8_t)(BT_QCA_BAUD_OPCODE >> 8), 1, BT_QCA_BAUD_3200000 };
+ 	struct bt_qca_version v = { 0 };
+-	uint32_t divider;
+ 
+ 	if (rate != 3200000) {
+ 		say("bt: bt_baud=%u: only 3200000 is known here; staying at %u\n", rate, baud);
+ 		return true;
+ 	}
++	if (w->wcn3990) {
++		(void)hear_out(50);
++	}
+ 	wr(SE(SE_UART_MANUAL_RFR), SE_MANUAL_RFR_EN | SE_RFR_NOT_READY);
+ 	if (!transmit(speed, sizeof(speed))) {
+ 		wr(SE(SE_UART_MANUAL_RFR), 0);
+ 		return false;
+ 	}
+ 	bt_sleep_ms(10);
+-	baud = rate;
+-	if (!(dfs ? preset_for(rate) : rcg_set_for(rate))) {
++	if (!uart_speed(rate)) {
+ 		return false;
+ 	}
+-	divider = source_hz / (rate * sampling);
+-	wr(SE(SE_GENI_CLK_SEL), clock_select & 7);
+-	wr(SE(GENI_SER_M_CLK_CFG), divider << 4 | 1);
+-	wr(SE(GENI_SER_S_CLK_CFG), divider << 4 | 1);
+ 	uart_restart_rx();
+ 	wr(SE(SE_UART_MANUAL_RFR), 0);
+-	say("bt: the UART at %u (the engine at %u Hz, divider %u); the version asked again\n", rate, source_hz, divider);
++	if (w->wcn3990 && !hear_out(100)) {
++		uart_say("nothing said of the new speed");
++	}
++	say("bt: the UART at %u (the engine at %u Hz, divider %u); the version asked again\n", rate, source_hz,
++	    source_hz / (rate * sampling));
+ 	return command(getver, sizeof(getver), answers_version, &v, 1000, false);
+ }
+ 
+@@ -1086,6 +1168,9 @@ wait_segment(uint32_t number)
+ 			}
+ 			return answer > 0;
+ 		}
++		if (length == 7 && event[1] == 0x0e && event[4] == 0 && event[5] == 0) {
++			continue;       /* the Command Complete of no command: a WCN3990 says one after every vendor event */
++		}
+ 		say("bt: an event (%02x, %u bytes) while a segment's answer was waited for\n", event[1], (unsigned)length);
+ 	}
+ 	say("bt: segment %u: no answer within 2 s\n", number);
+@@ -1163,8 +1248,8 @@ firmware(const struct bt_qca_version *v)
+ 	unsigned n;
+ 	int changed;
+ 
+-	snprintf(patch_name, sizeof(patch_name), "msbtfw%02x.mbn", digits);
+-	snprintf(nvm_name, sizeof(nvm_name), "msnv%02x.bin", digits);
++	snprintf(patch_name, sizeof(patch_name), w->patch, digits);
++	snprintf(nvm_name, sizeof(nvm_name), w->nvm, digits);
+ 	/* bt_nvm_file=NAME: another NVM of fw/ in its place (a bisection of what of it the Wi-Fi of the same chip minds) */
+ 	{
+ 		char other[sizeof(nvm_name)];
+@@ -1175,18 +1260,20 @@ firmware(const struct bt_qca_version *v)
+ 		}
+ 	}
+ 	if ((data = hakios_image_file("fw", patch_name, &size, NULL)) == NULL) {
+-		snprintf(patch_name, sizeof(patch_name), "msbtfw%02x.tlv", digits);
++		snprintf(patch_name, sizeof(patch_name), w->patch_else, digits);
+ 		data = hakios_image_file("fw", patch_name, &size, NULL);
+ 	}
+ 	if (data == NULL) {
+-		say("bt: no fw/msbtfw%02x.mbn or .tlv in the small image: the phone's /vendor/bt_firmware/image/ into "
+-		    "firmware/redwood/fw/\n", digits);
++		say("bt: no fw/%s in the small image or the loader's pack: it is the phone's own, /vendor/bt_firmware/image/\n",
++		    patch_name);
+ 		return false;
+ 	}
+-	n = bt_qca_command(command_bytes, sizeof(command_bytes), BT_QCA_OPCODE, config, sizeof(config));
+-	if (!command(command_bytes, n, answers_config, &code, 2000, true) || code != 0) {
+-		say("bt: the patch configuration was not taken (%#x)\n", code);
+-		return false;
++	if (!w->wcn3990) {
++		n = bt_qca_command(command_bytes, sizeof(command_bytes), BT_QCA_OPCODE, config, sizeof(config));
++		if (!command(command_bytes, n, answers_config, &code, 2000, true) || code != 0) {
++			say("bt: the patch configuration was not taken (%#x)\n", code);
++			return false;
++		}
+ 	}
+ 	if (!download(patch_name, data, size)) {
+ 		return false;
+@@ -1196,13 +1283,18 @@ firmware(const struct bt_qca_version *v)
+ 		say("bt: bt_nvm=0: no NVM sent\n");
+ 		goto logging;
+ 	}
+-	if ((data = hakios_image_file("fw", nvm_name, &size, NULL)) == NULL || size > sizeof(nvm)) {
++	if ((data = hakios_image_file("fw", nvm_name, &size, NULL)) == NULL) {
++		snprintf(nvm_name, sizeof(nvm_name), w->nvm_else, digits);
++		data = hakios_image_file("fw", nvm_name, &size, NULL);
++	}
++	if (data == NULL || size > sizeof(nvm)) {
+ 		say("bt: no fw/%s in the small image (or more than %u bytes)\n", nvm_name, (unsigned)sizeof(nvm));
+ 		return false;
+ 	}
+ 	memcpy(nvm, data, (size_t)size);
+ 	changed = bt_qca_nvm_fit(nvm, (uint32_t)size, baud == 3200000 ? BT_QCA_BAUD_3200000 : BT_QCA_BAUD_115200,
+-	    darwin_address(address) ? address : NULL, said, sizeof(said), nvm_mode == 2 ? BT_QCA_NVM_KEEP_DEEP_SLEEP : 0);
++	    darwin_address(address) ? address : NULL, said, sizeof(said), (nvm_mode == 2 ? BT_QCA_NVM_KEEP_DEEP_SLEEP : 0) |
++	    (w->wcn3990 ? BT_QCA_NVM_WCN3990 : 0));
+ 	if (changed < 0) {
+ 		say("bt: fw/%s is no NVM this driver understands\n", nvm_name);
+ 		return false;
+@@ -1212,9 +1304,11 @@ firmware(const struct bt_qca_version *v)
+ 		return false;
+ 	}
+ logging:
+-	n = bt_qca_command(command_bytes, sizeof(command_bytes), BT_QCA_LOGGING_OPCODE, logging, sizeof(logging));
+-	if (!command(command_bytes, n, answers_logging, NULL, 2000, true)) {
+-		say("bt: the controller's logging not turned off (going on)\n");
++	if (!w->wcn3990) {
++		n = bt_qca_command(command_bytes, sizeof(command_bytes), BT_QCA_LOGGING_OPCODE, logging, sizeof(logging));
++		if (!command(command_bytes, n, answers_logging, NULL, 2000, true)) {
++			say("bt: the controller's logging not turned off (going on)\n");
++		}
+ 	}
+ 	say("bt: %u packets of the controller's own log passed over until now\n", log_packets);
+ 	say("bt: HCI_Reset after the firmware\n");
+@@ -1325,8 +1419,8 @@ controller_receive(uint8_t *h4, unsigned room, unsigned wait_ms)
+ 	return (int)have;
+ }
+ 
+-static const struct board_bt_controller wcn6750 = {
+-	.name = "the WCN6750's Bluetooth", .send = controller_send, .receive = controller_receive, .kick = uart_kick,
++static struct board_bt_controller controller = {
++	.send = controller_send, .receive = controller_receive, .kick = uart_kick,
+ };
+ 
+ /* ---- bring-up ------------------------------------------------------------------------------------------------ */
+@@ -1336,13 +1430,19 @@ static void
+ power_down(void)
+ {
+ 	if (irq_attached) {
+-		gic_v3_spi_detach(UART_INTID);
++		gic_v3_spi_detach(w->intid);
+ 		irq_attached = false;
+ 	}
+-	if (en_changed) {
+-		gpio_set(PIN_BT_EN, false);
++	if (powered && !w->wcn3990) {
++		gpio_set(w->bt_en, false);
+ 		say("bt: BT_EN low\n");
++	} else if (powered && uart_changed) {
++		if (rd(SE(SE_GENI_STATUS)) & 1) {
++			(void)transmit_failed();        /* (a packet on its way: the pulse is a command of its own) */
++		}
++		(void)power_pulse(PULSE_OFF, 2400);
+ 	}
++	powered = false;
+ 	if (uart_changed) {
+ 		wr(SE(SE_GENI_M_CMD_CTRL), 1u << 1);    /* abort both */
+ 		wr(SE(SE_GENI_S_CMD_CTRL), 1u << 1);
+@@ -1364,7 +1464,7 @@ power_down(void)
+ 	}
+ 	if (pins_changed) {
+ 		for (unsigned i = 0; i < 4; i++) {      /* (BT_EN stays an output, low) */
+-			wr(GPIO_CFG(pins[i]), saved_pins[i]);
++			wr(GPIO_CFG(pin(i)), saved_pins[i]);
+ 		}
+ 		pins_changed = false;
+ 	}
+@@ -1375,20 +1475,20 @@ power_down(void)
+ static bool
+ look(uint32_t addresses[SUPPLIES])
+ {
+-	for (unsigned i = 0; i < 6; i++) {
+-		uint32_t cfg = rd(GPIO_CFG(pins[i]));
++	for (unsigned i = 0; i < PINS_KNOWN; i++) {
++		uint32_t cfg = rd(GPIO_CFG(pin(i)));
+ 
+ 		saved_pins[i] = cfg;
+-		say("bt: gpio%u: configuration %#x (function %u, pull %u, %u mA, %s), reads %u\n", pins[i], cfg, (cfg >> 2) & 15, cfg & 3,
+-		    (((cfg >> 6) & 7) + 1) * 2, cfg & (1u << 9) ? (rd(GPIO_IO(pins[i])) & 2 ? "drives high" : "drives low") : "an input",
+-		    gpio_get(pins[i]));
++		say("bt: gpio%u: configuration %#x (function %u, pull %u, %u mA, %s), reads %u\n", pin(i), cfg, (cfg >> 2) & 15, cfg & 3,
++		    (((cfg >> 6) & 7) + 1) * 2, cfg & (1u << 9) ? (rd(GPIO_IO(pin(i))) & 2 ? "drives high" : "drives low") : "an input",
++		    gpio_get(pin(i)));
+ 	}
+ 	clocks_say(true);
+-	if (branch_on(GCC(CBCR_SE7), 1) && branch_on(GCC(CBCR_S_AHB), 1) && branch_on(GCC(CBCR_M_AHB), 1)) {
+-		say("bt: serial engine 7 is clocked: GENI_FW_REVISION_RO %#x, status %#x\n", rd(SE(GENI_FW_REVISION_RO)),
++	if (branch_on(GCC(w->se_clock), 1) && branch_on(GCC(w->s_ahb), 1) && branch_on(GCC(w->m_ahb), 1)) {
++		say("bt: the serial engine is clocked: GENI_FW_REVISION_RO %#x, status %#x\n", rd(SE(GENI_FW_REVISION_RO)),
+ 		    rd(SE(SE_GENI_STATUS)));
+ 	} else {
+-		say("bt: serial engine 7's clocks are off: its registers are read once they are on\n");
++		say("bt: the serial engine's clocks are off: its registers are read once they are on\n");
+ 	}
+ 	return supplies_known(addresses);
+ }
+@@ -1407,8 +1507,8 @@ bt_thread(__unused void *argument, __unused wait_result_t result)
+ 	{
+ 		const struct hakios_board *board = hakios_board();
+ 
+-		se = ml_io_map(board->bt_wcn6750.serial_engine, SE_SIZE);
+-		qup = ml_io_map(board->bt_wcn6750.wrapper, QUP_SIZE);
++		se = ml_io_map(w->serial_engine ? w->serial_engine : board->bt_wcn6750.serial_engine, SE_SIZE);
++		qup = ml_io_map(w->wrapper ? w->wrapper : board->bt_wcn6750.wrapper, QUP_SIZE);
+ 		gcc = ml_io_map(board->clocks.gcc, GCC_SIZE);
+ 		tlmm = ml_io_map(board->pins.tlmm, TLMM_SIZE);
+ 		cmd_db = ml_io_map_wcomb(board->rpmh.cmd_db, CMD_DB_SIZE);
+@@ -1422,12 +1522,14 @@ bt_thread(__unused void *argument, __unused wait_result_t result)
+ 		goto done;
+ 	}
+ 	/* the controller held in reset while the UART is set up and tried on its own */
+-	gpio_set(PIN_BT_EN, false);
+-	gpio_configure(PIN_BT_EN, 0, PULL_DOWN, 2, true);       /* dt: bt_en_sleep, output low, pulled down */
+-	/* (SW_CTRL is the controller's to drive and left as the firmware has it: an input pulled down, as Android's
+-	 * pinctrl and Linux's sc7280 boards have it. Without the pull it floats while the controller is in reset.) */
+-	gpio_configure(PIN_SW_CTRL, 0, PULL_DOWN, 2, false);
+-	en_changed = true;
++	if (!w->wcn3990) {
++		gpio_set(w->bt_en, false);
++		gpio_configure(w->bt_en, 0, PULL_DOWN, 2, true);        /* dt: bt_en_sleep, output low, pulled down */
++		/* (SW_CTRL is the controller's to drive and left as the firmware has it: an input pulled down, as Android's
++		 * pinctrl and Linux's sc7280 boards have it. Without the pull it floats while the controller is in reset.) */
++		gpio_configure(w->sw_ctrl, 0, PULL_DOWN, 2, false);
++		powered = true;
++	}
+ 	if (!supplies_on(addresses)) {
+ 		goto failed;
+ 	}
+@@ -1436,12 +1538,25 @@ bt_thread(__unused void *argument, __unused wait_result_t result)
+ 		goto failed;
+ 	}
+ 	uart_say("set up");
+-	uart_loopback();
+-	/* hci_qca.c's qca_regulator_init(): BT_EN low, then high, 50 ms each */
+-	bt_sleep_ms(50);
+-	gpio_set(PIN_BT_EN, true);
+-	bt_sleep_ms(50);
+-	say("bt: BT_EN high; SW_CTRL %u\n", gpio_get(PIN_SW_CTRL));
++	/*
++	 * Not with a WCN3990: the loop's bytes are on the TX pin as well, and it learns the UART's speed from the first it
++	 * hears once it has power. After them the Surface Duo's took 115200 for 129600 until its power went (2026-12-27).
++	 */
++	if (!w->wcn3990) {
++		uart_loopback();
++	}
++	/* hci_qca.c's qca_regulator_init(): BT_EN low, then high, 50 ms each; a WCN3990's pulses, off, then on */
++	if (w->wcn3990) {
++		powered = true;
++		if (!power_pulse(PULSE_OFF, 2400) || !power_pulse(PULSE_ON, BAUD_START)) {
++			goto failed;
++		}
++	} else {
++		bt_sleep_ms(50);
++		gpio_set(w->bt_en, true);
++		bt_sleep_ms(50);
++		say("bt: BT_EN high; SW_CTRL %u\n", gpio_get(w->sw_ctrl));
++	}
+ 	uart_say("powered");
+ 	/* what the lines did while the controller came up (a break, a stray byte) out of the FIFO (Linux reopens the port) */
+ 	uart_restart_rx();
+@@ -1492,14 +1607,17 @@ bt_thread(__unused void *argument, __unused wait_result_t result)
+ 		}
+ 		say("bt: the controller runs its ROM (bt_fw=0)\n");
+ 	}
+-	if (gic_v3_spi_attach(UART_INTID, false, uart_interrupt, NULL) != KERN_SUCCESS) {
+-		say("bt: the UART's interrupt (%u) could not be had\n", UART_INTID);
++	if (gic_v3_spi_attach(w->intid, false, uart_interrupt, NULL) != KERN_SUCCESS) {
++		say("bt: the UART's interrupt (%u) could not be had\n", w->intid);
+ 		goto failed;
+ 	}
+-	gic_v3_spi_mask(UART_INTID);                    /* (unmasked only while the thread waits) */
++	gic_v3_spi_mask(w->intid);                    /* (unmasked only while the thread waits) */
+ 	irq_attached = true;
+ 	{
+-		int error = board_bt_start(&wcn6750);
++		int error;
++
++		controller.name = w->name;
++		error = board_bt_start(&controller);
+ 
+ 		if (error != 0) {
+ 			say("bt: not handed to Darwin (%d)\n", error);
+@@ -1529,8 +1647,10 @@ hakios_bt_wcn6750_init(void)
+ 		level = 0;
+ 		return;
+ 	}
+-	if (!hakios_board_has(HAKIOS_HAS_BLUETOOTH_WCN6750)) {
+-		say("bt: bt=N is for a phone whose board.dts lists \"bluetooth-wcn6750\", and this is not one\n");
++	if (hakios_board_has(HAKIOS_HAS_BLUETOOTH_WCN3990)) {
++		w = &wirings[1];
++	} else if (!hakios_board_has(HAKIOS_HAS_BLUETOOTH_WCN6750)) {
++		say("bt: bt=N is for a phone whose board.dts lists \"bluetooth-wcn6750\" or \"bluetooth-wcn3990\", and this is not one\n");
+ 		level = 0;
+ 		return;
+ 	}
+diff --git a/drivers/board/bt_wcn6750_qca.h b/drivers/board/bt_wcn6750_qca.h
+index 3bf5f5c6..8fb48087 100644
+--- a/drivers/board/bt_wcn6750_qca.h
++++ b/drivers/board/bt_wcn6750_qca.h
+@@ -188,12 +188,19 @@ bt_qca_answered(uint8_t mode, uint32_t size, uint32_t number)
+ 	return mode == BT_QCA_ANSWERS_ALL || mode == BT_QCA_NO_COMPLETE || number + 1 >= bt_qca_segments(size);
+ }
+ 
++/* The kind the older chips' vendor event (a WCN3990's) gives for the answer to REQUEST (btqca.h, EDL_*_RES_EVT) */
++static inline uint8_t
++bt_qca_event_kind(uint8_t request)
++{
++	return request == BT_QCA_VERSION_REQUEST ? 0x02 : request == BT_QCA_TLV_REQUEST ? 0x04 : request;
++}
++
+ /*
+  * The parameters of the controller's answer to a vendor command of Qualcomm's with sub-command REQUEST, in EVENT (an
+  * H4 packet of N bytes): the offset of what follows the response code and the request, and the response code in
+  * *CODE; 0 when the event is no such answer (another event, which the caller passes over). Two forms: a Command
+  * Complete of OPCODE (the WCN3991 on): 04 0e length credits opcode(2) code request ...; and the older chips' vendor
+- * event: 04 ff length code request ...
++ * event: 04 ff length code request-or-its-kind ...
+  */
+ static inline unsigned
+ bt_qca_answer(const uint8_t *event, unsigned n, uint16_t opcode, uint8_t request, uint8_t *code)
+@@ -203,7 +210,8 @@ bt_qca_answer(const uint8_t *event, unsigned n, uint16_t opcode, uint8_t request
+ 		*code = event[6];
+ 		return 8;
+ 	}
+-	if (n >= 5 && event[0] == 4 && event[1] == 0xff && event[2] >= 2 && 3u + event[2] <= n && event[4] == request) {
++	if (n >= 5 && event[0] == 4 && event[1] == 0xff && event[2] >= 2 && 3u + event[2] <= n &&
++	    (event[4] == request || event[4] == bt_qca_event_kind(request))) {
+ 		*code = event[3];
+ 		return 5;
+ 	}
+@@ -218,8 +226,9 @@ static inline int
+ bt_qca_segment_answer(const uint8_t *event, unsigned n)
+ {
+ 	uint8_t code = 0xff;
++	unsigned at = bt_qca_answer(event, n, BT_QCA_OPCODE, BT_QCA_TLV_REQUEST, &code);
+ 
+-	if (bt_qca_answer(event, n, BT_QCA_OPCODE, BT_QCA_TLV_REQUEST, &code) == 0) {
++	if (at == 0) {
+ 		/* a Command Complete of 0xfc00 with nothing after its status: the older chips' plain answer */
+ 		if (n == 7 && event[0] == 4 && event[1] == 0x0e && event[2] == 4 && event[4] == (uint8_t)BT_QCA_OPCODE &&
+ 		    event[5] == (uint8_t)(BT_QCA_OPCODE >> 8)) {
+@@ -227,7 +236,8 @@ bt_qca_segment_answer(const uint8_t *event, unsigned n)
+ 		}
+ 		return 0;
+ 	}
+-	return code == 0 ? 1 : -1;
++	/* (a vendor event has the segment's own result after its kind) */
++	return code == 0 && (at != 5 || n < 6 || event[5] == 0) ? 1 : -1;
+ }
+ 
+ struct bt_qca_version {
+@@ -273,6 +283,7 @@ bt_qca_rom_digits(const struct bt_qca_version *v)
+  * NVM this understands (nothing is changed then).
+  */
+ #define BT_QCA_NVM_KEEP_DEEP_SLEEP 0x1u     /* (bt_qca_nvm_fit's LEAVE) tag 27 left as the file has it */
++#define BT_QCA_NVM_WCN3990         0x2u     /* a WCN3990's: tag 17 has the speed in its third byte (btqca.c), tag 161 is left */
+ 
+ static inline int
+ bt_qca_nvm_fit(uint8_t *nvm, uint32_t size, uint8_t baud, const uint8_t *address, char *said, unsigned room, unsigned leave)
+@@ -309,17 +320,18 @@ bt_qca_nvm_fit(uint8_t *nvm, uint32_t size, uint8_t baud, const uint8_t *address
+ 		if (i + 12 + n > length) {
+ 			return -1;
+ 		}
+-		if (id == 17 && n >= 2) {
+-			uint8_t before0 = data[0], before1 = data[1];
++		if (id == 17 && n >= 3) {
++			uint8_t *speed = &data[leave & BT_QCA_NVM_WCN3990 ? 2 : 1];
++			uint8_t before0 = data[0], before1 = *speed;
+ 
+ 			data[0] &= (uint8_t)~0x80;
+-			data[1] = baud;
+-			if (data[0] != before0 || data[1] != before1) {
++			*speed = baud;
++			if (data[0] != before0 || *speed != before1) {
+ 				changed++;
+ 			}
+ 			if (said != NULL && used < room) {
+ 				used += (unsigned)snprintf(said + used, room - used, "tag 17 (transport) %02x %02x -> %02x %02x; ",
+-				    before0, before1, data[0], data[1]);
++				    before0, before1, data[0], *speed);
+ 			}
+ 		} else if (id == 27 && n >= 1 && !(leave & BT_QCA_NVM_KEEP_DEEP_SLEEP)) {
+ 			uint8_t before = data[0];
+@@ -329,7 +341,7 @@ bt_qca_nvm_fit(uint8_t *nvm, uint32_t size, uint8_t baud, const uint8_t *address
+ 			if (said != NULL && used < room) {
+ 				used += (unsigned)snprintf(said + used, room - used, "tag 27 (deep sleep) %02x -> %02x; ", before, data[0]);
+ 			}
+-		} else if (id == 161 && n >= 4) {
++		} else if (id == 161 && n >= 4 && !(leave & BT_QCA_NVM_WCN3990)) {
+ 			uint32_t before = bt_qca_le32(data), after = before & ~(1u << 17);
+ 
+ 			data[2] = (uint8_t)(after >> 16);
+diff --git a/tools/boards.py b/tools/boards.py
+index ef111d06..64d0cb89 100755
+--- a/tools/boards.py
++++ b/tools/boards.py
+@@ -207,7 +207,7 @@ FEATURE_NEEDS = {'bluetooth-wcn-uart': ('pins', 'clocks', 'rpmh', 'spmi'), 'virt
+                  'speaker-aw88261': ('pins', 'clocks', 'rpmh', 'smmu'), 'haptic-aw86927': ('pins',),
+                  'imu-lsm6dso': ('pins',), 'imu-bmi160': ('pins',),
+                  'adsp': ('rpmh', 'ipc'), 'slpi-sm8150': ('rpmh', 'ipc'), 'wifi-wcn6750': ('rpmh', 'pins', 'spmi', 'ipc', 'smmu'), 'wifi-wcn3990': ('rpmh', 'smmu'), 'mic-wcd938x': ('pins', 'lpass'),
+-                 'bluetooth-wcn6750': ('pins', 'clocks', 'rpmh')}
++                 'bluetooth-wcn6750': ('pins', 'clocks', 'rpmh'), 'bluetooth-wcn3990': ('pins', 'clocks', 'rpmh')}
+ # ... and the stream of the SMMU that a part's DMA comes in on: [stream ID, mask], from the device tree's iommus
+ STREAM_OF = {'speaker-aw88261': 'audio_stream', 'wifi-wcn6750': 'wifi_stream', 'wifi-wcn3990': 'wifi_stream', 'camera-sm7325': 'camera_stream'}
+ # ... and the block its driver rings the SoC's other processors through
+@@ -244,6 +244,7 @@ FEATURE_BOOTARGS = {
+     'modem-sm7325': 'modem=1',
+     'modem-sm8150': 'modem_step=N; modem=1',
+     'bluetooth-wcn6750': 'bt=-1 looks; bt=1 identifies the controller; bt=2 is Bluetooth for Darwin',
++    'bluetooth-wcn3990': 'bt=-1 looks; bt=1 identifies the controller; bt=2 is Bluetooth for Darwin',
+ }
+ # features that are a driver of one part as one phone has it wired, by the first word of their names
+ PART_DRIVERS = ('bluetooth', 'touch', 'speaker', 'haptic', 'imu', 'torch', 'camera', 'wifi', 'mic', 'modem')
+diff --git a/workbench/README.md b/workbench/README.md
+index 4beec1c0..bee377e2 100644
+--- a/workbench/README.md
++++ b/workbench/README.md
+@@ -99,6 +99,7 @@ installed is left out, and said.
+ | `bt_hci_test.c`, `bt_qca_test.c`, `bt_queue_test.c` | What is answered or changed between bluetoothd and the controller (`board/bt_hci.h`), the firmware's files and segments (`board/bt_qca.h`), the two queues between them (`board/bt_queue.h`) | Packets' lengths; no key, pairing code or connection's data in a log; the vendor commands' answers with what bluetoothd's parsers read; the controller's events as bluetoothd is to see them; a TLV patch, a configuration and an ELF file told apart, every byte in segments of 243, the answers each mode leaves out; the line and the ring held to a plain list over twenty thousand steps |
+ | `bt_host_test.c` | Darwin's side of Bluetooth (`board/bt_host.c`): its kernel control com.apple.uart.sk.bluetooth called as XNU's sockets call it, in front of a controller that keeps what it is sent (Skywalk a stand-in that opens no channel) | One socket at a time: a second refused while one is connected, the first one's half-written packet reaching the controller whole; a write, or the UART's settings, from a socket that is not the connected one refused and changing nothing |
+ | `bt_wcn6750_test.c` | redwood's WCN6750 driver's plain parts (`board/bt_wcn6750_qca.h`, with `board/bt_queue.h`), on the phone's own byte strings | The controller's version answer and its fields; the NVM made fit (the address tag, the transport, deep sleep kept or left as the phone's file has it) in a file with and without its outer header; the patch's segments and their answers; the ring across its end |
++| `bt_wcn3990_test.c` | the same driver as a whole (`board/bt_wcn6750.c`) with the Surface Duo's WCN3990, against models of the serial engine, its clock, RPMh, the pins and the controller | Nothing written at `bt=-1`; the supplies before the first pulse, the two pulses each at its speed and without flow control; the version, the speed, the patch and the NVM as this chip takes them, in both ways the engine's clock can be set; a controller that is silent or refuses, and the way back to the loader, end with the off pulse. The controller's side follows a Surface Duo's log: its version, a speed learnt from the first bytes it hears, a Command Complete after each vendor event that has to be heard before the speed changes. |
+ | `scmi_perf_test.c` | The CPU performance diagnostics over SCMI (`board/scmi_perf.c`), unchanged, against a firmware behind the channel's shared memory and doorbell | The version, the domains and each one's level and limits are read and said; no more than four domains; a firmware that does not answer, answers with an error, with another message's token, refuses, or answers longer than the shared memory (by a word, or more) is believed in nothing; an answer that fills it is taken; a channel the board describes wrong (no shared memory, no mailbox, a doorbell past the page or off a word) is said and nothing is asked, a doorbell in the page's last word is rung; a level read back with an error after a set is said as none; only when asked, on a board that lists it. In every scenario every message asked is one that only reads. |
+ | `audio_device_test.c` | `/dev/hakios-audio` (`board/audio.c`), unchanged | What a program writes goes to the driver that plays it, 1024 frames a pass, whole frames only; once the writer stops a line says how long, how much of it was sound and how loud, and what the sink did not take; a recording keeps the first seconds asked for, a block a write, and never runs past its memory, even when one-frame writes bring more block headers than it was made for; the volume Darwin sets is kept with how many times it was set. |
+ | `audio_plugin_test.c` | The audio server's plug-in (`components/audio/audio_plugin.c`), unchanged, included with just enough of CoreFoundation, CoreAudio and the Mach clock, its devices never opened, called through its own table as the HAL calls it | The speaker's volume reaches the kernel in eighths of a dB under the loudest, 48 dB from top to bottom, 0 as silence; a volume that is not a number -- as a scalar, in decibels or to be converted -- is silence, never the loudest, and reads back as a number. The actuator started and stopped while the speaker plays leaves the speaker's count of frames, and the line at its stop, as they were; only the speaker is said to play. |
+diff --git a/workbench/bt_wcn3990_test.c b/workbench/bt_wcn3990_test.c
+new file mode 100644
+index 00000000..afcafc61
+--- /dev/null
++++ b/workbench/bt_wcn3990_test.c
+@@ -0,0 +1,462 @@
++/*
++ * The WCN6750's driver (drivers/board/bt_wcn6750.c) with the Surface Duo's WCN3990 wired to it, run against models of
++ * the serial engine, its clock, RPMh, the pins and the controller. The controller answers only when it was powered as
++ * the chip wants it -- its supplies on, 0xc0 at 2400 baud, then 0xfc at 115200 -- and only at the speed it is at.
++ * What it says of itself, of a new speed and to HCI_Reset is as the Surface Duo's said it (2026-12-27); its answers to
++ * the segments are as Linux's btqca.c reads a WCN3990's (vendor event 0x04).
++ *
++ * And it learns the UART's speed from the first it hears once it has power: with anything but the two pulses on TX
++ * before that (a test of the engine's own loop is on the pins too) the Duo's took 115200 for 129600 until its power
++ * went, and understood nothing.
++ */
++#include <unistd.h>
++#include "fakekernel.h"
++#include "board/board.h"
++/* (the driver has a variable of the model's name) */
++#define rsc             rsc_model
++#include "rsc_model.h"
++#undef rsc
++#include "tlmm_model.h"
++#include "cmd_db_image.h"
++
++#define ENGINE          0x00c8c000UL            /* qupv3_se13_4uart */
++#define WRAPPER         0x00cc0000UL
++#define RCG_AT          0x1e4d8                 /* gcc_qupv3_wrap2_s3_clk_src */
++#define ENGINE_CLOCK    0x1e4d4
++#define VOTES_AT        0x52014
++
++static struct hakios_board duo;
++static uint32_t engine[0x1000], clocks[0x60000 / 4];
++static int failures;
++#define CHECK(c, ...) do { if (!(c)) { failures++; fprintf(stderr, "FAIL %s:%d: %s: ", __FILE__, __LINE__, #c); \
++	fprintf(stderr, __VA_ARGS__); fputc('\n', stderr); } } while (0)
++
++/* the controller */
++static struct {
++	bool off_seen, on;              /* the two pulses */
++	bool heard, misled;             /* it has been switched on once; other bytes came before that */
++	uint32_t baud;                  /* the speed it listens and speaks at */
++	bool silent, refuses;           /* (scenarios) */
++	bool owes;                      /* its word on the new speed, said once the host is ready for it */
++	unsigned versions, resets, offs, segments;
++	uint8_t came[2][1200];          /* the patch, the configuration */
++	unsigned got[2], file;
++} chip;
++static uint8_t patch[700], nvm_file[96];
++static uint8_t tx[300], rx[600];
++static unsigned tx_size, tx_want, rx_size, rx_pos, unexpected;
++static bool presets, irq_on;
++static struct { uint32_t address, value; } asked[64];   /* of RPMh, in order */
++static unsigned asked_count;
++extern char log_text[];
++
++static uint32_t
++line_speed(void)
++{
++	uint32_t select = engine[0x7c / 4] & 7, cfg, m, n, hz;
++	uint32_t at = RCG_AT / 4;
++
++	if (presets) {
++		cfg = clocks[at + 7 + select], m = clocks[at + 23 + select], n = clocks[at + 39 + select];
++	} else {
++		cfg = clocks[at + 1], m = clocks[at + 2], n = clocks[at + 3];
++	}
++	hz = (cfg >> 8 & 7) == 6 ? 300000000 : 19200000;
++	if (cfg >> 12 & 3) {
++		hz = (uint32_t)((uint64_t)hz * m / ((~n & 0xffff) + m));
++	}
++	/* (a wrapper before version 2.5 takes 32 samples a bit) */
++	return engine[0x48 / 4] >> 4 ? hz / (engine[0x48 / 4] >> 4) / 32 : 0;
++}
++
++static void
++says(const void *bytes, unsigned length)
++{
++	memcpy(rx + rx_size, bytes, length);
++	rx_size += length;
++}
++
++static bool
++supplied(void)
++{
++	/* ldoa7, ldoc2, ldoc11 and the reference clock: a voltage and enabled, the clock enabled alone */
++	static const struct { uint32_t address, value; } want[] = { { 0x40100, 1800 }, { 0x40104, 1 }, { 0x40108, 7 }, { 0x40200, 1304 },
++	    { 0x40204, 1 }, { 0x40208, 7 }, { 0x40300, 3104 }, { 0x40304, 1 }, { 0x40308, 7 }, { 0x40404, 1 } };
++	unsigned found = 0;
++
++	for (unsigned i = 0; i < sizeof(want) / sizeof(want[0]); i++) {
++		for (unsigned k = 0; k < asked_count; k++) {
++			if (asked[k].address == want[i].address && asked[k].value == want[i].value) {
++				found++;
++				break;
++			}
++		}
++	}
++	return found == sizeof(want) / sizeof(want[0]);
++}
++/* a whole transmit of the host's, at the speed the line runs */
++static void
++sent(void)
++{
++	static const uint8_t getver[] = { 1, 0x00, 0xfc, 1, 0x19 }, faster[] = { 1, 0x48, 0xfc, 1, 17 }, reset[] = { 1, 3, 0x0c, 0 };
++	uint32_t speed = line_speed();
++	bool ready = engine[0x2ac / 4] == 0, flow = !(engine[0x25c / 4] & 2);
++
++	engine[0x610 / 4] |= 1;
++	if (!chip.heard && !(tx_size == 1 && (tx[0] == 0xc0 || tx[0] == 0xfc))) {
++		chip.misled = true;
++	}
++	if (engine[0x22c / 4] & 1) {
++		says(tx, tx_size);              /* (the engine's own loop) */
++		return;
++	}
++	if (tx_size == 1 && tx[0] == 0xc0) {
++		CHECK(speed == 2400 && !flow && !ready, "the off pulse at 2400 baud, no flow control: %u, %d, %d", speed, flow, ready);
++		CHECK(supplied(), "the supplies on before the first pulse");
++		chip.off_seen = true;
++		chip.on = false;
++		chip.offs++;
++		return;
++	}
++	if (tx_size == 1 && tx[0] == 0xfc && !chip.on) {
++		CHECK(speed == 115200 && !flow && !ready && chip.off_seen, "the on pulse at 115200, after the off one: %u", speed);
++		chip.on = chip.heard = true;
++		chip.baud = chip.misled ? 129600 : 115200;
++		says("\0", 1);                  /* (the line moves while it comes up) */
++		return;
++	}
++	if (!chip.on || chip.silent) {
++		return;
++	}
++	CHECK(speed == chip.baud, "a command at %u, the controller at %u", speed, chip.baud);
++	if (speed != chip.baud) {
++		return;
++	}
++	if (tx_size == sizeof(faster) && !memcmp(tx, faster, sizeof(faster))) {
++		/* (with an answer of its own not out yet when the host is no longer ready, the Duo's never changed) */
++		CHECK(!ready && rx_pos == rx_size, "the host not ready while the speed changes, and all heard before: %u bytes",
++		    rx_size - rx_pos);
++		if (rx_pos == rx_size) {
++			chip.baud = 3200000;
++			chip.owes = true;
++		}
++		return;
++	}
++	CHECK(flow && ready, "flow control on for commands");
++	if (tx_size == sizeof(getver) && !memcmp(tx, getver, sizeof(getver))) {
++		static const uint8_t version[] = { 4, 0xff, 14, 0, 0x02, 0x0a, 0, 0, 0, 0x99, 0x66, 0x01, 0x10, 0x24, 0x02, 0x01, 0x40,
++		    4, 0x0e, 4, 1, 0, 0, 0 };
++
++		chip.versions++;
++		says(version, sizeof(version));
++	} else if (tx_size == sizeof(reset) && !memcmp(tx, reset, sizeof(reset))) {
++		static const uint8_t done[] = { 4, 0x0e, 4, 1, 3, 0x0c, 0 };
++
++		chip.resets++;
++		says(done, sizeof(done));
++	} else if (tx_size > 6 && tx[1] == 0 && tx[2] == 0xfc && tx[4] == 0x1e && chip.file < 2) {
++		uint8_t answer[] = { 4, 0xff, 3, 0, 0x04, 0 };
++		unsigned whole = chip.file ? sizeof(nvm_file) : sizeof(patch);
++		bool last;
++
++		CHECK(chip.got[chip.file] + tx[5] <= whole, "no more than the file");
++		memcpy(chip.came[chip.file] + chip.got[chip.file], tx + 6, tx[5]);
++		chip.got[chip.file] += tx[5];
++		chip.segments++;
++		last = chip.got[chip.file] == whole;
++		answer[5] = chip.refuses && last;
++		if (last || chip.file == 1) {           /* (the patch's download mode: its last segment alone) */
++			says(answer, sizeof(answer));
++		}
++		chip.file += last;
++	} else {
++		CHECK(false, "a command a WCN3990 is not sent: %02x %02x %02x %02x %02x", tx[0], tx[1], tx[2], tx[3], tx[4]);
++	}
++}
++
++uint32_t
++hakios_test_rd(vm_offset_t address)
++{
++	if (address >= ENGINE && address < ENGINE + 0x4000) {
++		unsigned reg = (unsigned)(address - ENGINE), left = rx_size - rx_pos;
++		uint32_t word = 0;
++
++		CHECK((clocks[VOTES_AT / 4] & 0x86) == 0x86, "the engine's register %#x read with its clocks off", reg);
++		switch (reg) {
++		case 0x68:
++			return 0x200;
++		case 0x800:
++			return 0;
++		case 0x804:
++			return left ? (left + 3) / 4 | (left <= 4 && left % 4 ? 1u << 31 | (left % 4) << 28 : 0) : 0;
++		case 0x780:
++			for (unsigned j = 0; j < 4 && rx_pos < rx_size; j++) {
++				word |= (uint32_t)rx[rx_pos++] << (8 * j);
++			}
++			if (rx_pos == rx_size) {
++				rx_pos = rx_size = 0;
++			}
++			return word;
++		}
++		return engine[reg / 4];
++	}
++	if (address == WRAPPER + 4) {
++		return 0x10050000;
++	}
++	if (address >= duo.clocks.gcc && address < duo.clocks.gcc + 0x60000) {
++		unsigned reg = (unsigned)(address - duo.clocks.gcc);
++
++		if (reg == ENGINE_CLOCK || reg == 0x1e004 || reg == 0x1e008) {
++			unsigned bit = reg == ENGINE_CLOCK ? 7 : reg == 0x1e004 ? 2 : 1;
++
++			return clocks[VOTES_AT / 4] & 1u << bit ? 0 : 1u << 31;
++		}
++		return clocks[reg / 4];
++	}
++	if (rsc_model.base != 0 && address >= rsc_model.base && address < rsc_model.base + 0x2a0) {
++		return rsc_model_rd(address);
++	}
++	return tlmm_model_rd(address);
++}
++
++void
++hakios_test_wr(vm_offset_t address, uint32_t value)
++{
++	if (address >= ENGINE && address < ENGINE + 0x4000) {
++		unsigned reg = (unsigned)(address - ENGINE);
++
++		if (reg == 0x618) {
++			engine[0x610 / 4] &= ~value;
++		} else if (reg == 0x648) {
++			engine[0x640 / 4] &= ~value;
++		} else if (reg == 0x604) {
++			engine[0x610 / 4] |= value == 1u << 2 ? 1u << 4 : 1u << 5;
++		} else if (reg == 0x634) {
++			engine[0x640 / 4] |= value == 1u << 2 ? 1u << 4 : 1u << 5;
++		} else if (reg == 0x600) {
++			tx_size = 0;
++			tx_want = engine[0x270 / 4];
++		} else if (reg == 0x700) {
++			for (unsigned i = 0; i < 4 && tx_size < tx_want && tx_size < sizeof(tx); i++) {
++				tx[tx_size++] = (uint8_t)(value >> 8 * i);
++			}
++			if (tx_size == tx_want) {
++				sent();
++			}
++		} else {
++			engine[reg / 4] = value;
++		}
++		if (reg == 0x2ac && value == 0 && chip.owes) {
++			static const uint8_t done[] = { 4, 0xff, 2, 0x92, 0x01, 4, 0x0e, 4, 1, 0, 0, 0 };
++
++			CHECK(line_speed() == chip.baud, "the host at the new speed when it is ready: %u", line_speed());
++			chip.owes = false;
++			says(done, sizeof(done));
++		}
++		return;
++	}
++	if (address >= duo.clocks.gcc && address < duo.clocks.gcc + 0x60000) {
++		unsigned reg = (unsigned)(address - duo.clocks.gcc);
++
++		if (reg == VOTES_AT || (reg >= RCG_AT && reg <= RCG_AT + 16 && !presets)) {
++			clocks[reg / 4] = reg == RCG_AT ? value & ~1u : value;
++		} else {
++			unexpected++;
++			fprintf(stderr, "MODEL: a write of %#x to the clock controller at %#x\n", value, reg);
++		}
++		return;
++	}
++	if (rsc_model.base != 0 && address >= rsc_model.base && address < rsc_model.base + 0x2a0) {
++		if (address == rsc_model.base + 0x14 && (value & 1u << 24)) {
++			for (unsigned i = 0; i < COMMANDS; i++) {
++				if ((rsc_model.enabled & 1u << i) && asked_count < 64) {
++					asked[asked_count].address = rsc_model.address[i];
++					asked[asked_count++].value = rsc_model.data[i];
++				}
++			}
++		}
++		rsc_model_wr(address, value);
++		return;
++	}
++	tlmm_model_wr(address, value);
++}
++
++vm_offset_t ml_io_map(vm_offset_t phys, vm_size_t size __unused) { return phys; }
++vm_offset_t ml_io_map_wcomb(vm_offset_t phys __unused, vm_size_t size __unused) { return (vm_offset_t)DB; }
++void hakios_rpmh_lock(void) { }
++/* (the wait on the interrupt, which begins once Darwin has the controller: not run here) */
++wait_result_t assert_wait_deadline(event_t event __unused, int how __unused, uint64_t deadline __unused) { return 0; }
++void hakios_rpmh_unlock(void) { }
++kern_return_t
++gic_v3_spi_attach(uint32_t intid, bool edge, void (*handler)(void *, uint32_t) __unused, void *context __unused)
++{
++	CHECK(intid == 32 + 585 && !edge, "the UART's interrupt: %u", intid);
++	irq_on = true;
++	return KERN_SUCCESS;
++}
++void gic_v3_spi_detach(uint32_t intid __unused) { irq_on = false; }
++void gic_v3_spi_mask(uint32_t intid __unused) { }
++void gic_v3_spi_unmask(uint32_t intid __unused) { }
++
++#pragma GCC diagnostic ignored "-Wformat"
++#define KERNEL 1
++#define HAKIOS_MMIO_TEST 1
++#include "board/board.c"
++/* (the driver's own names for what the models have as well) */
++#define cmd_db_slave    driver_db_slave
++#define cmd_db_header   driver_db_header
++#define cmd_db_entry    driver_db_entry
++#include "board/bt_wcn6750.c"
++
++const uint8_t *
++hakios_image_file(const char *dir, const char *name, uint64_t *size, int *disk_out)
++{
++	(void)disk_out;
++	CHECK(strcmp(dir, "fw") == 0, "in fw/: %s", dir);
++	if (strcmp(name, "crbtfw21.tlv") == 0) {
++		*size = sizeof(patch);
++		return patch;
++	}
++	if (strcmp(name, "crnv21.bin") == 0) {
++		*size = sizeof(nvm_file);
++		return nvm_file;
++	}
++	return NULL;
++}
++
++static const struct board_bt_controller *handed;
++
++int
++board_bt_start(const struct board_bt_controller *controller)
++{
++	handed = controller;
++	return 0;
++}
++
++static void
++files(void)
++{
++	/* the patch: a TLV file whose header says that its last segment alone is answered (download mode 3) */
++	for (unsigned i = 0; i < sizeof(patch); i++) {
++		patch[i] = (uint8_t)(i * 7 + 1);
++	}
++	patch[0] = 1, patch[1] = (uint8_t)(sizeof(patch) - 4), patch[2] = (sizeof(patch) - 4) >> 8, patch[3] = 0, patch[14] = 3;
++	/* the configuration: tag 17, tag 27 and tag 161 */
++	static const uint8_t tags[] = { 17, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x91, 0x01, 0x0e, 0x00,
++	    27, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01, 0x05,
++	    161, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01, 0xf0, 0x0f, 0x00 };
++
++	memset(nvm_file, 0, sizeof(nvm_file));
++	nvm_file[0] = 2, nvm_file[1] = sizeof(tags);
++	memcpy(nvm_file + 4, tags, sizeof(tags));
++}
++
++static void
++setup(void)
++{
++	static const struct resource list[] = { { "ldoa7", 0x40100, NULL, 0 }, { "ldoc2", 0x40200, NULL, 0 },
++	    { "ldoc11", 0x40300, NULL, 0 }, { "rfclka2", 0x40400, NULL, 0 } };
++
++	board = "phone-cmd";
++	duo = *hakios_board();
++	duo.features = HAKIOS_HAS_BLUETOOTH_WCN3990;
++	duo.clocks.gcc = 0x00100000;
++	/* (SM8150's pins are in tiles, the four of this UART in the second) */
++	duo.pins.tlmm = 0x03d00000;
++	duo.pins.tiles = 2;
++	duo.pins.tile_base[0] = 0x03100000;
++	duo.pins.tile_base[1] = 0x03500000;
++	memset(duo.pins.pin_tile, 0, sizeof(duo.pins.pin_tile));
++	for (unsigned i = 43; i <= 46; i++) {
++		duo.pins.pin_tile[i] = 1;
++	}
++	tlmm_model_tiles(duo.pins.tile_base, 2, duo.pins.pin_tile, 175);
++	duo.rpmh.rsc = 0x18220000;
++	duo.rpmh.tcs_offset = 0xd00;
++	rsc_model.base = 0x18220000 + 0xd00;
++	found = &duo;
++	engine[0xe24 / 4] = engine[0xe28 / 4] = 32u << 24 | 16u << 16;
++	if (presets) {
++		/* the engine picks among preset rates: 7.3728 MHz the second, 102.4 MHz the fourth */
++		static const struct { uint32_t cfg, m, n; } rate[8] = { { 0x1, 0, 0 }, { 0x2601, 384, 15625 }, { 0x2601, 768, 15625 },
++		    { 0x2601, 128, 375 } };
++
++		clocks[RCG_AT / 4 + 5] = 1;
++		for (unsigned l = 0; l < 8; l++) {
++			clocks[RCG_AT / 4 + 7 + l] = rate[l].cfg;
++			clocks[RCG_AT / 4 + 23 + l] = rate[l].m;
++			clocks[RCG_AT / 4 + 39 + l] = ~(rate[l].n - rate[l].m) & 0xffff;
++		}
++	}
++	empty();
++	slave(0, 4, list, 4);
++	files();
++	fake_delay_divisor = 20;
++}
++
++static void
++run(const char *args)
++{
++	boot_args = args;
++	hakios_bt_wcn6750_init();
++	for (unsigned i = 0; i < 20000 && bt_state == 1; i++) {
++		usleep(1000);
++	}
++	usleep(20000);
++}
++
++int
++main(int argc, char **argv)
++{
++	static const char *const scenarios[] = { "look", "identified", "darwins", "darwins_presets", "silent", "refused", "quiesced" };
++
++	if (argc < 2) {
++		for (unsigned i = 0; i < sizeof(scenarios) / sizeof(scenarios[0]); i++) {
++			puts(scenarios[i]);
++		}
++		return 0;
++	}
++	const char *scenario = argv[1];
++
++	presets = !strcmp(scenario, "darwins_presets");
++	chip.silent = !strcmp(scenario, "silent");
++	chip.refuses = !strcmp(scenario, "refused");
++	setup();
++	if (!strcmp(scenario, "look")) {
++		clocks[VOTES_AT / 4] = 0;
++		run("bt=-1");
++		CHECK(bt_state == 0 && !rsc_model.writes && !model.writes && clocks[VOTES_AT / 4] == 0, "nothing written: %s", log_text);
++	} else if (!strcmp(scenario, "identified")) {
++		run("bt=1");
++		CHECK(bt_state == 3 && logged("ROM 0x1001, SoC 0x40010224: firmware files 01"), "its version: %s", log_text);
++		CHECK(chip.segments == 0 && handed == NULL && chip.versions == 1, "no more than that");
++	} else if (!strncmp(scenario, "darwins", 7) || !strcmp(scenario, "quiesced")) {
++		run("bt=2");
++		CHECK(bt_state == 2 && handed != NULL && irq_on, "handed to Darwin: %s", log_text);
++		CHECK(chip.baud == 3200000 && line_speed() == 3200000 && chip.versions == 2, "at 3.2 Mbit/s, the version asked at both");
++		CHECK(chip.got[0] == sizeof(patch) && !memcmp(chip.came[0], patch, sizeof(patch)), "the patch whole, as it is");
++		CHECK(chip.got[1] == sizeof(nvm_file) && chip.resets == 1, "the configuration whole, then a reset");
++		/* tag 17: no in-band sleep, the speed in its third byte; tag 27: no deep sleep; tag 161 is not this chip's */
++		CHECK(chip.came[1][16] == 0x11 && chip.came[1][17] == 0x01 && chip.came[1][18] == 17, "tag 17: %02x %02x %02x",
++		    chip.came[1][16], chip.came[1][17], chip.came[1][18]);
++		CHECK(chip.came[1][32] == 0 && chip.came[1][33] == 5, "tag 27: %02x", chip.came[1][32]);
++		CHECK(chip.came[1][46] == 0x01 && chip.came[1][48] == 0x0f, "tag 161 left alone");
++		for (unsigned i = 43; i <= 46; i++) {
++			CHECK((model.cfg[i] >> 2 & 15) == 1, "pin %u the UART's", i);
++		}
++		CHECK(chip.on, "on");
++		if (!strcmp(scenario, "quiesced")) {
++			hakios_bt_wcn6750_quiesce();
++			CHECK(!chip.on && chip.offs == 2, "off by its pulse on the way back to the loader");
++			CHECK(!irq_on && !(clocks[VOTES_AT / 4] & 0x86) && !model.cfg[45], "the interrupt, the clocks, the pins given back");
++		}
++	} else if (chip.silent || chip.refuses) {
++		run("bt=2");
++		CHECK(bt_state == -1 && handed == NULL && !chip.on && chip.offs == 2, "powered down by its pulse: %s", log_text);
++		CHECK(!chip.refuses || logged("segment 2 refused"), "the refusal said: %s", log_text);
++	}
++	CHECK(!unexpected && !model.elsewhere && !rsc_model.elsewhere, "every access where something is (%u, %u, %u)", unexpected,
++	    model.elsewhere, rsc_model.elsewhere);
++	fprintf(stderr, "%-20s %s\n", scenario, failures ? "FAILED" : "ok");
++	return failures ? 1 : 0;
++}
+diff --git a/workbench/run.sh b/workbench/run.sh
+index f74f612f..7910fb8c 100755
+--- a/workbench/run.sh
++++ b/workbench/run.sh
+@@ -144,7 +144,7 @@ scenarios() {
+ 		timeout 120 $runner "$binary" "$scenario" || failed=1
+ 	done
+ }
+-for test in bt_uart_test bt_hci_test bt_qca_test bt_queue_test bt_host_test bt_wcn6750_test loader_test loader_window_test loader_download_test loader_dsu_test loader_log_partition_test loader_own_partition_test board_test drivers_list_test touch_goodix_wiring_test touch_fts_wiring_test touch_fts_read_test touch_goodix_poll_test touch_reports_test touch_fts_reports_test touch_fts_thread_test touch_ft5x06_test touch_spihid_test geni_se_test geni_i2c_test bq27742_test geni_uart_test geni_spi_test spmi_test cmd_db_test rpmh_test tlmm_test tlmm_tiles_test qcom_cc_test qcom_pll_test qcom_vreg_test qcom_icc_test i2c_gpio_test smem_test glink_queue_test qrtr_frame_test mdt_test ipc_test backlight_driver_test thermal_driver_test cpufreq_driver_test ddr_driver_test buttons_driver_test rtc_driver_test torch_driver_test battery_driver_test plug_watch_test haptic_driver_test imu_driver_test adreno_driver_test cell_driver_test mpss_driver_test nas_test loc_xtra_test speaker_driver_test scmi_perf_test audio_device_test station_test apple80211_test lx_test camera_wiring_test camera_driver_test sound_driver_test wifi_driver_test mic_driver_test adsp_driver_test fastrpc_driver_test ssc_driver_test sparse_driver_test ufs_driver_test ufs_whitelist_test ufs_native_read_test input_queue_test guard_test gic_v3_irq_test psci_smp_test a64emu_test user_exception_trace_test memory_floor_test sandbox_blastdoor_test drivers_kconfig_test orientation_test sensor_axes_test sensors_test lsm6dso_test bmi160_test example_led_test; do
++for test in bt_uart_test bt_hci_test bt_qca_test bt_queue_test bt_host_test bt_wcn6750_test bt_wcn3990_test loader_test loader_window_test loader_download_test loader_dsu_test loader_log_partition_test loader_own_partition_test board_test drivers_list_test touch_goodix_wiring_test touch_fts_wiring_test touch_fts_read_test touch_goodix_poll_test touch_reports_test touch_fts_reports_test touch_fts_thread_test touch_ft5x06_test touch_spihid_test geni_se_test geni_i2c_test bq27742_test geni_uart_test geni_spi_test spmi_test cmd_db_test rpmh_test tlmm_test tlmm_tiles_test qcom_cc_test qcom_pll_test qcom_vreg_test qcom_icc_test i2c_gpio_test smem_test glink_queue_test qrtr_frame_test mdt_test ipc_test backlight_driver_test thermal_driver_test cpufreq_driver_test ddr_driver_test buttons_driver_test rtc_driver_test torch_driver_test battery_driver_test plug_watch_test haptic_driver_test imu_driver_test adreno_driver_test cell_driver_test mpss_driver_test nas_test loc_xtra_test speaker_driver_test scmi_perf_test audio_device_test station_test apple80211_test lx_test camera_wiring_test camera_driver_test sound_driver_test wifi_driver_test mic_driver_test adsp_driver_test fastrpc_driver_test ssc_driver_test sparse_driver_test ufs_driver_test ufs_whitelist_test ufs_native_read_test input_queue_test guard_test gic_v3_irq_test psci_smp_test a64emu_test user_exception_trace_test memory_floor_test sandbox_blastdoor_test drivers_kconfig_test orientation_test sensor_axes_test sensors_test lsm6dso_test bmi160_test example_led_test; do
+ 	source=$HERE/$test.c
+ 	[ -f "$source" ] || source=$EXAMPLES/$test.c
+ 	echo "== $test (host${SANITIZE[0]:+, sanitizers})"

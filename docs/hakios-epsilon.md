@@ -1032,7 +1032,8 @@ its start, 161 times a boot: signal 5, `swift_unexpectedError` in `V68+PipelineL
     picture; a volume on the flash keeps everything. `init` now deletes it at every start, and iOS makes the widgets again.
   - Physical: 8 of 8 starts over USB reached the lock screen, and `chronod` did not stand in that call in any of them. In
     the two measured without the change it did, also in the one that came up.
-  - `bluetoothd` still ends and is started again every ten seconds or so: this phone has no Bluetooth driver yet.
+  - `bluetoothd` still ends and is started again every ten seconds or so: this phone has no Bluetooth driver yet (it has
+    since 2026-12-27, below).
 - **How much is written to the flash** (patches 0038 and 0039). Measured with a count of the UFS driver's writes every ten
   seconds and, for the search, one per file with the callers' stacks (neither is in the tree).
   - At the home screen with nothing happening, 9.6 to 10.3 MB/s were written, more than 800 GB a day. About every 7 s the
@@ -1251,7 +1252,7 @@ Design and plan: `docs/superpowers/specs/2026-12-23-distribution-kit-design.md`,
 
 ## Touch over the hinge, and turning iOS off (2026-12-24)
 
-- **Speed** (physical, from RAM, 2026-12-26; `tools/duo-fps.jobs` moves Settings, the home screen's pages and the
+- **Speed** (physical, from RAM, 2026-12-26; `tools/duo-fps.jobs` moves the home screen, its pages and the
   notifications, `tools/duo_fps.py` counts): 38.2 frames a second while it moves with the settings of 2026-12-25, 50.5 with
   what follows; the median from frame to frame 16.8 ms (the panel's 60 Hz), 19% of the frames over 20 ms. Runs of one image
   differ by a few frames a second.
@@ -1267,11 +1268,87 @@ Design and plan: `docs/superpowers/specs/2026-12-23-distribution-kit-design.md`,
   - The limiter's trip 78 C (was 70): 65 C on average and 77 at most over the run, 62 and 71 before.
   - Tried and left: tiles for passes of fewer than 32 draws (`metal_gmem_draws=8` and `4`): the GPU's time 14.9 s to 17.1 and
     16.6.
-  - Not done: the instructions rewritten in the cache itself, out of line, so that nothing traps (a new `userdata`).
+  - **CSSC rewritten in the cache itself** (patch 0054, 2026-12-26). `pacstrip` turns each CSSC word
+    into a branch to a short sequence of ARMv8.0 instructions and back. The sequences stand behind the stub islands, where
+    the addresses up to the next 4 MB were free and every branch reaches; that one file of the cache grows with them, its
+    mapping, signature and page hashes too. 677,607 words moved, 8.5 MB added. In 6,109 places the flags may be read after,
+    so they are kept. Left alone: `libcorecrypto` (it sums its own code), table data between constants (13 words of
+    `libsystem_m`), the programs outside the cache, and `LDAPUR`/`STLUR` with an offset (226 in real code).
+    - *On this Mac:* `tests/test_pacstrip_cssc.py` runs every sequence, those of all the cache's words as well (3.3 million
+      runs, none wrong). A check apart from `pacstrip` read the whole new cache against the old one: every branch goes and
+      returns right, no sequences overlap, all 373,828 page hashes agree.
+    - *Emulated:* the phone's kernel sources, built for QEMU, with the whole system image on this Mac's processor, which
+      lacks CSSC as well: iOS's own dyld maps the cache, and iOS starts as far as with the old one (SpringBoard and
+      `backboardd` run; there is no GPU). The kernel did 166 thousand instructions in 87 s instead of 85.8 million.
+      On QEMU's own Cortex-A76 the new image starts as well, slower (184 processes in 110 s), without an undefined
+      instruction.
+    - *Physical* (2026-12-26/27, with the owner's word): the new system image written to `userdata` from ABL's fastboot, 14
+      parts in two minutes, not read back in full. The start image of the 50.5 run then started iOS from it three times: no
+      panic, the picture right, no program failing that did not fail before. Emulated instructions a run: 215.6 million
+      before, 26.9 to 35.8 million now; where those come from is not looked into.
+    - *Frame rate:* 50.6 (first start, LaunchServices' database made again), 52.3 and 51.7, against 50.5; late frames 21, 17
+      and 17%, against 19%. That is within what runs of one image differ, so at most a small gain. The window server's
+      processor time a frame hardly changed; the GPU is still behind most late frames (105 to 174 a run).
+    - *Open:* the home screen's wallpaper is black in the pictures of these runs, and in those of 2026-12-26 with the old cache
+      too; the photographs of 2026-12-25 show it. Not looked into.
+  - **Less for the GPU to draw** (2026-12-27, Arcturus).
+    - *Hidden draws left out* (`CommandBuffer::hideUnder`). In a dear pass CoreAnimation fills the whole screen up to four
+      times over and then puts the wallpaper over it: 2.6 of 5 ms. Once an opaque quad is recorded, the earlier draws of its
+      pass that touch no pixel outside it and write no attachment it does not become packets the GPU steps over. Only for
+      CoreAnimation's own layer function, whose position is a matrix times the vertex; `metal_hide=0` draws them again.
+    - *Tiles or sysmem by what each cost* (`CommandQueue::likeVerdict`): a pass of 12 draws or more always went to tiles; now
+      its like is tried in sysmem as well, and the cheaper way is kept.
+    - *On this Mac:* 328 engine tests, none failed. With the shader compiler in, 6 checks of 3 tests fail, the same ones as
+      without this change.
+    - *Physical* (RAM starts): the GPU's time over the test 15.3 s before, 14.7 with the choice of tiles, 13.4 and 13.3 with
+      both; submissions over 12 ms 183 to 200 before, 111 and 86 with both. Of 142,176 vertices read none had changed when
+      the buffer was committed. No panic; the last picture is the old engine's but for the clock, the battery and a counter.
+    - *Frame rate:* 51.6 both times, against 50.5 to 52.3 before: no gain. In the last run 157 of 1072 frames were late: 85
+      with the GPU over 14 ms, 69 with encoding over 12 ms, 63 started late (a frame may count more than once). (Written here
+      first: encoding, drawing and the copy to the panel come one after the other and fill the 16.7 ms. That was wrong: the
+      window server begins the next frame while the GPU draws the last. What is lost are refreshes at which it begins none.)
+  - **The window server's own losses** (2026-12-27). `tl:` lines (`touch_lat=1`) tell for every refresh
+    without a new frame why there was none. Where the interface moves without a stop it now draws 60 a second.
+    - *Found:* 10 to 60 ms of a slow frame went into new GPU memory (0.64 ms a MB: wired 0.26, zeroed 0.24, pushed out of the
+      cache 0.07, entered in the GPU's tables 0.07; a layer of the whole screen is 20 MB, a transition asks for five in 0.15
+      s), into image uploads, into files looked up on the way, and into upstream's "Arcturus Shader Cache" sheet.
+    - *Changed in the engine:* the sheet off (`arcturus_hud=0`, now in the usual boot line) and the compiled shaders read into
+      memory at the start; one buffer of 1 MB for many programs; buffer sizes in eight steps between powers of two and a pool
+      of 256 MB for the window server; large uploads copied by four threads; contents that are undefined not zeroed; the
+      switches of a test that are files looked for with `metal_files=1` alone.
+    - *Changed in the kernel:* twice as many spare buffers, and a kept or spare one may be up to half as large again as what is
+      asked for.
+    - *Seen* (RAM starts, the test's second round of 34 s): refreshes lost while the window server still encoded 52 before, 13
+      to 16 now; lost to a busy GPU 26 before, 3 to 10 now. Frames begun a second in motion 52.3 before, 55.0 to 55.5 now;
+      58 without the refreshes at which no program had asked for anything. A new engine starts with an empty shader cache, so
+      its first start is slower.
+    - *Left:* some 40 to 50 refreshes a round at which nothing was asked for. For part of them there is nothing to draw: at the
+      end of a swipe the page moves one pixel in two or three refreshes. For the rest SpringBoard is late: its main thread
+      computes for 25 to 100 ms at a turn while pages change (`hakios/epsilon/probe/main_thread_probe.m`), in iOS's own code,
+      spread thin over it; logging is 4% of that, waiting 3%.
+    - *The test's "settings" part was not Settings.* `rwtouch open com.apple.Preferences` answers "opened" on the Duo's
+      system, but the home screen stays in front (pictures of 2026-12-27): every "settings" figure up to then is the home
+      screen under the flicks. `tools/duo-fps.jobs` now taps the icon. With Settings really open, second round: 54.5 frames
+      begun a second in motion, 56.3 without the refreshes at which nothing was asked for; the driver's own count over the
+      whole run 51.8. Scrolling Settings' list gives 56 to 58.
+    - *Opening and closing an application* is what the GPU only just manages: 13 to 15 ms a frame of 16.7. CoreAnimation draws
+      the application's window at 2688x2560, copies it (2686x2514) and makes smaller sizes of it, 11 ms together, and then the
+      screen, 4.4 ms.
+    - *Open:* in one run of five with Settings opened that way, the GPU took four to five times as long for some seconds (37
+      ms for a frame that takes 8), and opening and closing fell to 18 to 29 frames a second. It did not come back in the runs
+      that measured each submission (`gpu_log=1`, whose "tl: Q" lines now name the program). SpringBoard itself now and then
+      gives the GPU a job of 34 to 54 ms, which nothing can interrupt; that alone does not explain it.
+    - *Looked at and left:* the L3 cache's clock (at step 13 of 14 already; the last one made a load 1.5% faster). Following
+      the panel's readout (`fb_scan`): the two panels do not run together, 59.93 and 60.27 a second by the interfaces'
+      own counters (`INTF_TEAR_LINE_COUNT`; the frame and line counters HakiOS reads stay 0 here).
   - **In `boot_b`** (2026-12-26, with the owner's word): `duet-081-oneshot-fast`, by the ZIP in TWRP started from RAM; read back
     the same by the ZIP and over `adb`, the verified-boot record unchanged. Its payload had run from RAM to the lock screen;
     this image had not. The owner reported the same day that it starts by itself and is much faster. What the GPU's fixed
     585 MHz costs the battery is not measured.
+  - **In `boot_b` since 2026-12-27** (with the owner's word): `duet-081-oneshot-smooth`, with the two parts above, the same way.
+    Read back the same by the ZIP and over `adb`, the verified-boot record unchanged. Its payload had run from RAM to the lock
+    screen, picture right, 22.2 s from `launchd` to the unlocked screen (23.5 with the image before). Its own start is for
+    the owner to see: it has no USB.
 - **The slider to turn off lies across both screens.** The touch controller has two panels, each with a finger of its own,
   so a finger dragged over the hinge was lifted from one and landed on the other, and every drag ended there.
   `spihid_protocol.h` now makes one finger of it: one that was dragged up to the hinge and leaves its panel there is waited
@@ -1311,6 +1388,75 @@ Design and plan: `docs/superpowers/specs/2026-12-23-distribution-kit-design.md`,
 - **In `boot_b`** (2026-12-25, with the owner's word): `duet-081-standalone10`, touch over the hinge, turning off and
   Auto-Lock. ABL's own `fastboot flash boot_b` was refused with "Device Error", as on 2026-12-19; the ZIP in TWRP, started
   from RAM, wrote it and read back the same.
+
+## Bluetooth (2026-12-27)
+
+`hakios_ram.py --bluetooth [LEVEL]` (feature `bluetooth-wcn3990`, boot argument `bt=`: -1 looks, 1 identifies, 2 hands
+the controller to Darwin, the default). The firmware comes from the phone's own Bluetooth partition by the payload's
+`firmware=` list. RAM starts bt1-bt13, nothing flashed.
+
+What the phone showed:
+
+- The chip is a WCN3998: product 0xa, patch 0x6699, ROM 0x1001, SoC 0x40010224, board id 0. It takes `crbtfw21.tlv`
+  (947 segments, 1.0 s at 3.2 Mbit/s) and `crnv21.bin`.
+- It answered nothing at first. The driver's own loopback test of the serial engine was the cause: those bytes come out
+  on the TX pin, the chip learns the UART's speed from the first it hears after power, and it took 115200 for 129600.
+  Other supplies, clock votes and longer waits made no difference.
+- The speed change failed as long as RFR went up with an event still on its way. All is heard out before it now.
+- `bluetoothd` ended at each start with signal 11 at 0x350: it makes the object for its chip by the phone's model and
+  knows none for V68AP that MobileGestalt says yes to. `libhakios-bluetoothd.dylib` (small image, `etc/inject.conf`)
+  answers yes for the iPhone 11 too, inside `bluetoothd` alone.
+- With that it connects, sets the controller up without one of its commands left unanswered, and scans: LE advertising
+  reports from devices around come in. Five `LE Set Advertising Set Random Address` are refused with 0x42 (the set does
+  not exist yet); nothing seen to follow from it. Wi-Fi has its address at the same time.
+
+The owner opened Settings' Bluetooth pane in run bt14 and reported that pairing works. The run's log has the search
+(six inquiries, eight devices found) and no connection to any device: no connect or pairing command, no such event, no
+data to a device; 2221 of its 2445 packets are kept, the missing 224 are from ninety minutes earlier. So searching is
+confirmed, a paired and connected device is not.
+
+Not seen yet: that, and sound over Bluetooth. The kit has Bluetooth since release 0.3, and says so. The dialog for a pairing code is in Settings' own bundle
+(`BluetoothSettings.bundle`), so it is on the image; `BluetoothUIService.app`, left out, has the banners.
+
+## Sound (2026-12-27)
+
+`hakios_ram.py --audio --boot-arg sound=4` (feature `speaker-wcd9340`): what iOS plays comes out of the phone's one speaker.
+RAM starts au3-au11, nothing flashed. The owner played a page of test sounds from the Mac in Safari and reported that the
+sound works; how clean it is was not said.
+
+The way there: audio DSP -> its port `SLIMBUS_0_RX` -> channels 144 and 145 of the SLIMbus (16 bits, 48 kHz) -> the WCD9340
+codec's port 16 and interpolator 7 -> SoundWire data port 1 -> a WSA881x amplifier (chip id 0/1) let out of shutdown by
+GPIO 142. The codec hears channel 144 alone, so `board/sound.c` puts the mean of left and right in both. New drivers:
+`board/slimbus.c`, `board/wcd9340.c`; the DSP's stream, the guard and `/dev/hakios-audio` are HakiOS's own. iOS's side
+needed no change: `HakiosAudio.driver` was on the image already.
+
+What the phone showed:
+
+- au4-au6: the DSP took 48365 frames a second without an error and the codec's port ran over. The codec has to be told that
+  its master clock is 9.6 MHz (register 0x0003, bits 1:0 = 1); from au7 on nothing runs over or dry.
+- au8, 84 dB under the loudest: the output stage goes on and off, 15 looks at its status without a fault.
+- au10, `sound_below=0`: iOS plays a sound of its own about a minute after the start (peak 13 % of full scale), the volume
+  keys reach the driver (25.5, 24.5, 22.5 dB under), and the melody of the test page ran 14 s at a peak of 51 %.
+- That melody is as loud as it gets: the guard's 12 dB of gain took it to full scale, and its limiter took up to 6.9 dB off
+  again in about 200,000 of 672,000 frames. No average held it down.
+- au11: the same start and iOS's own sound, once the bus's and the DSP's addresses had moved to the SoC and board files.
+
+Limits:
+
+- Loudness: the amplifier's booster is off and its own gain 0 dB, an estimated 60 mW at most (reckoned, not measured).
+- The amplifier's temperature is not reckoned with, nor what it measures at the speaker. The guard's averages alone hold
+  the level; a fault that its status shows is said in the log and does not stop it, unless it no longer answers.
+- `Library/Audio/Tunings/` is still left out of the system image. No microphone, no earpiece, no sound over Bluetooth.
+- In the kit since release 0.3, with the sensor DSP beside it (below). Not in the owner's `boot_b`.
+
+**Both DSPs in one start (2026-12-28).** `board/adsp_audio.c` compiles `board/adsp.c` a second time, with a state and a link of
+its own: the first copy runs the sensor DSP, the second the audio DSP (`dsp_audio=1`). The first passes the sound's commands
+on. Shared, behind locks both take: the always-on processor's mailbox, the shared memory's allocator, RPMh's slots. `--audio`
+and `--sensors` go together now, and `--audio` alone means `sound=4 sound_below=0`.
+
+- *On this Mac:* `adsp_driver_test` 10 scenarios and `adsp_audio_driver_test` 9, also with the address and undefined-behaviour
+  sanitizers; four faults put in, four caught. The kernel builds; the boot line is 840 characters of 904.
+- *Physical:* not run. Sound has been seen without the sensor DSP, folding without the audio DSP, never both in one start.
 
 ## M0 (2026-12-11)
 

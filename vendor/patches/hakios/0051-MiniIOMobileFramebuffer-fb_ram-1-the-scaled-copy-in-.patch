@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: rvbcrs <11782065+rvbcrs@users.noreply.github.com>
 Date: Sat, 26 Dec 2026 13:07:55 +0100
-Subject: [PATCH 51/53] MiniIOMobileFramebuffer: fb_ram=1, the scaled copy in
+Subject: [PATCH 51/63] MiniIOMobileFramebuffer: fb_ram=1, the scaled copy in
  vector rows and stripes
 
 The presenter scales iOS's picture to the panel's on the processor. On the Surface Duo that was 13.3 ms a frame: the

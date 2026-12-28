@@ -1,0 +1,23 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: rvbcrs <11782065+rvbcrs@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 19:14:22 +0100
+Subject: [PATCH 61/63] Documentation: what the Bluetooth packet trace leaves
+ out
+
+---
+ Documentation/bluetooth.md | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/Documentation/bluetooth.md b/Documentation/bluetooth.md
+index 32e32e8b..accac1ab 100644
+--- a/Documentation/bluetooth.md
++++ b/Documentation/bluetooth.md
+@@ -202,7 +202,7 @@ between boots.
+ | `bt_baud=115200` | The UART left at the ROM's speed; by default it goes to 3.2 Mbit/s after the version (Linux's speed: the patch in 0.8 s, not 15). |
+ | `bt_nvm=N` | 1 (default) the NVM made fit; 2 the same with its deep sleep left; 0 no NVM. `bt_nvm_file=NAME`: another file of `fw/` in its place. For bisecting the NVM. |
+ | `bt_quirks=BITS` | What is answered or changed between `bluetoothd` and the controller (`board/bt_hci.h`). |
+-| `bt_trace=N` | The first N packets each way in the log: `>` to the controller, `<` from it, `=` answered here. Advertising reports are left out. |
++| `bt_trace=N` | The first N packets each way in the log: `>` to the controller, `<` from it, `=` answered here. Advertising reports are left out, and of packets with a key, a pairing code or a connection's data only the header is said. |
+ 
+ `sysctl kern.hakios.bt_state`: 0 none, 1 coming up, 2 `bluetoothd`'s, 3 identified only, -1 failed.
+ 

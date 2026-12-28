@@ -45,7 +45,7 @@ ROOM = {'ipsw': 14, 'update': 4, 'drivers': 0, 'unpack': 40, 'cache': 0, 'small'
 FIPS = ('E6A6DC54E9934AA7FC0170C88B1F1A51A1F30F0F5142C2D4A04506CC2A099CCE',
         'E7F1C94AC4B9EF8D0EAC125E5EBF8270BC569E4D741CF0F77FD2FDE5F7FADDF6')
 PAYLOAD = ('--flash', '--duo', 'both', '--duo-system', '--gpu', '--metal', '--modem', '10', '--wifi', '--keep-data',
-           '--sensors', '--storage-later', '--boot-arg', 'metal_procs=InputUI', '--boot-arg', 'var_apfs=1')
+           '--sensors', '--audio', '--bluetooth', '--storage-later', '--boot-arg', 'metal_procs=InputUI', '--boot-arg', 'var_apfs=1')
 TRIES, PAUSE = 6, 5                             # answers without a byte in them before giving up; seconds between two
 
 

@@ -1,0 +1,548 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: rvbcrs <11782065+rvbcrs@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 11:19:04 +0100
+Subject: [PATCH 63/63] adsp: an SM8150's audio DSP beside its sensor DSP
+
+board/adsp_audio.c compiles board/adsp.c a second time, with a state and a link of its own. The first copy runs the
+sensor DSP (adsp=1), the second the audio DSP (dsp_audio=1), and the first passes the sound's commands on to it. Until
+now it was one of the two a boot: with sound the display did not fold.
+
+Tested on the host: adsp_driver_test, adsp_audio_driver_test. Not run on a phone yet.
+---
+ Documentation/boot-args.md         |   2 +-
+ Documentation/drivers.md           |   7 +-
+ Documentation/features.md          |   2 +-
+ Documentation/features.zh.md       |   2 +-
+ MAINTAINERS                        |   2 +
+ drivers/board/Kconfig              |   2 +-
+ drivers/board/adsp.c               |  96 +++++++++++++++++++--------
+ drivers/board/adsp_audio.c         |  21 ++++++
+ kernel/patches/0001-build.patch    |   3 +-
+ tools/boards.py                    |   2 +-
+ workbench/adsp_audio_driver_test.c |   6 ++
+ workbench/adsp_driver_test.c       | 101 +++++++++++++++++++++++++----
+ workbench/run.sh                   |   2 +-
+ 13 files changed, 197 insertions(+), 51 deletions(-)
+ create mode 100644 drivers/board/adsp_audio.c
+ create mode 100644 workbench/adsp_audio_driver_test.c
+
+diff --git a/Documentation/boot-args.md b/Documentation/boot-args.md
+index 3573aa0e..3fd64aeb 100644
+--- a/Documentation/boot-args.md
++++ b/Documentation/boot-args.md
+@@ -319,7 +319,7 @@ beside the code, so the file named in each heading has the full explanation.
+ | `adsp_wait` | each announcement, default 2200: what the loader needs to note the end of the log), adsp_wait=S (how long step 7 watches for "up", default 10), adsp_keep=1, adsp_again=1, adsp_return=1 (back to the loader when the steps are over), adsp_loud=1 (with adsp=1: nothing is kept back). |
+ | `battmgr` | The properties' numbers are this phone's firmware's, read with battmgr=2 and checked against what Android shows at the same moment (dumpsys battery, /sys/class/power_supply/battery): up to 9 they are those of Linux's qcom_battmgr.c (sm8350), from there on one more property comes before the temperatu… |
+ | `battmgr_plug` | battmgr_plug=MS: the port looked at every MS milliseconds instead (100 to 5000); battmgr_plug=0: the rounds alone, as before. |
+-| `dsp_audio` | dsp_audio=1: on an SM8150 the audio DSP is brought up, in the sensor DSP's place (one DSP a boot: with sound there is no posture). |
++| `dsp_audio` | dsp_audio=1: an SM8150's audio DSP as well, beside its sensor DSP (adsp=1) or without it |
+ 
+ ### `bsd/dev/board/audio.c`
+ 
+diff --git a/Documentation/drivers.md b/Documentation/drivers.md
+index 6513a81b..e037d230 100644
+--- a/Documentation/drivers.md
++++ b/Documentation/drivers.md
+@@ -115,14 +115,15 @@ side to see it by.
+ 
+ | File | Part | Feature / boot argument | Portability |
+ | --- | --- | --- | --- |
+-| `bsd/dev/board/adsp.c` | The audio DSP: started, and spoken to. Also carries the battery manager. | `adsp`, `adsp { }` / `adsp=1` | phone: the firmware directory, memory size and the gauge's units are data (`adsp { }`); the DSP's own addresses are the 7-series'. With `slpi-sm8150` it is the SM8150's sensor DSP (SLPI) instead, its doorbells in the APCS block (`ipc { apcs }`); with `dsp_audio=1` that SoC's audio DSP, in its place |
++| `bsd/dev/board/adsp.c` | The audio DSP: started, and spoken to. Also carries the battery manager. | `adsp`, `adsp { }` / `adsp=1` | phone: the firmware directory, memory size and the gauge's units are data (`adsp { }`); the DSP's own addresses are the 7-series'. With `slpi-sm8150` it is the SM8150's sensor DSP (SLPI) instead, its doorbells in the APCS block (`ipc { apcs }`) |
++| `bsd/dev/board/adsp_audio.c` | An SM8150's audio DSP beside its sensor DSP: `board/adsp.c` compiled a second time, with a state and a link of its own; `board/adsp.c` passes the sound's commands on to it. | `slpi-sm8150`, `adsp { audio-memory }` / `dsp_audio=1` | chip; its memory is data (`adsp { }`) |
+ | `bsd/dev/board/ssc.c`, `board/fastrpc.c` | Qualcomm's sensor hub (SSC) on the audio DSP, its registry served over FastRPC: the accelerometer, gyroscope, magnetometer, light and proximity sensor, steps and the pick-up gesture, for backboardd (`sys/board/motion.h`). | `adsp=1 sensors=1`; `sensors=2`: on `slpi-sm8150`, the phone's posture alone (`posture.h`), which folds the display | phone |
+ | `bsd/dev/board/audio.c` | `/dev/hakios-audio`: what Darwin plays, to whichever sink is there. | — | any |
+ | `bsd/dev/board/sound.c`, `board/guard.c` | What the DSP is told so the speakers play (two AW88261, or what is behind a WCD9340); speaker protection. | `speaker-aw88261` or `speaker-wcd9340` / `sound=N` with `adsp=1` | part; the sound's pins, its TDM interface and the DSP's stream are data (`speaker { }`, `smmu { }`) |
+ | `bsd/dev/board/mic.c` | The microphones on a WCD938x codec, through the DSP. | `mic-wcd938x` / `mic=N` with `adsp=1` | part; the codec's reset pin is data (`mic { }`), and so are the LPASS blocks and the SoundWire pins (`lpass { }`) |
+ | `bsd/dev/board/speaker.c` | Two Awinic AW88261 amplifiers on I2C. | `speaker-aw88261` / `speaker_probe=` | part; the bus's pins, each amplifier's address and interrupt and the sound's four pins are data (`speaker { }`) |
+-| `bsd/dev/board/slimbus.c` | An SM8150's SLIMbus, on which its audio codec is: our device on the bus, its message queues, the codec's registers, the samples' channels. | `speaker-wcd9340` / `slim=` with `adsp=1 dsp_audio=1`; `sound=N` implies it | chip; the blocks, streams and pins are in the driver |
+-| `bsd/dev/board/wcd9340.c` | A WCD9340 codec on that bus and one WSA881x amplifier on the codec's SoundWire bus: the Surface Duo's one speaker, for `board/sound.c`. | `speaker-wcd9340` / `sound=N` with `adsp=1 dsp_audio=1` | phone: the amplifier's pin and which of the codec's outputs it is on are in the driver. Not there: the amplifier's booster, its temperature, what it measures at the speaker |
++| `bsd/dev/board/slimbus.c` | An SM8150's SLIMbus, on which its audio codec is: our device on the bus, its message queues, the codec's registers, the samples' channels. | `speaker-wcd9340` / `slim=` with `dsp_audio=1`; `sound=N` implies it | chip; the blocks, streams and pins are in the driver |
++| `bsd/dev/board/wcd9340.c` | A WCD9340 codec on that bus and one WSA881x amplifier on the codec's SoundWire bus: the Surface Duo's one speaker, for `board/sound.c`. | `speaker-wcd9340` / `sound=N` with `dsp_audio=1` | phone: the amplifier's pin and which of the codec's outputs it is on are in the driver. Not there: the amplifier's booster, its temperature, what it measures at the speaker |
+ | `bsd/dev/board/haptic.c` | An Awinic AW86927 vibration motor driver. | `haptic-aw86927` / `haptic=` | part; which pins it is on and the motor's calibration are data (`haptic { }`) |
+ | `bsd/dev/board/torch.c` | The flash LED module of a PM8350C. | `torch-pm8350c` / `torch=` | part; the arbiter and where the module is on the PMICs' bus are data (`spmi { }`, `torch { }`) |
+ | `bsd/dev/board/camera.c` | cameras on an SM7325 as the board's `camera { }` wires them: sensors (four chips known), CSI, ISP. | `camera-sm7325` / `cam=` | part; each sensor's wiring and supplies, and which is Darwin's back and front camera, are data (`camera { }`), as are where the camera's clocks are in its clock controller and how its PLLs are configured (the SoC file's `camera { }`) |
+diff --git a/Documentation/features.md b/Documentation/features.md
+index 6058b743..3ae94470 100644
+--- a/Documentation/features.md
++++ b/Documentation/features.md
+@@ -40,7 +40,7 @@ the two the same. What each key means is in `arch/arm64/boot/dts/_template/soc.d
+ | `wifi-wcn3990` | `rpmh { }`; `smmu { }`: `wifi-stream` | `wifi { }`: `radio-model`, `dsp-memory`, `dsp-memory-size` | `wifi=1 with modem=1` |
+ | `slpi-sm8150` | `rpmh { }`; `ipc { }`: `apcs` | `adsp { }`: `firmware`, `memory`, `memory-size` | `adsp_step=N; adsp=1 with sensors=2: the posture of a phone that folds; sensors=1: every sensor` |
+ | `bluetooth-wcn3990` | `pins { }`; `clocks { }`; `rpmh { }` | nothing | `bt=-1 looks; bt=1 identifies the controller; bt=2 is Bluetooth for Darwin` |
+-| `speaker-wcd9340` | `pins { }`; `rpmh { }`; `smmu { }`: `audio-stream`; `slimbus { }` | nothing | `slim=2 looks; sound=N with adsp=1 dsp_audio=1` |
++| `speaker-wcd9340` | `pins { }`; `rpmh { }`; `smmu { }`: `audio-stream`; `slimbus { }` | nothing | `slim=2 looks; sound=N with dsp_audio=1` |
+ 
+ The brightness (`backlight { }`), the thermal floors (`thermal { }`), the PMIC's clock (`rtc { }`, which
+ needs `spmi { }` in the SoC file) and the partition that may be written (`storage { }`) are not
+diff --git a/Documentation/features.zh.md b/Documentation/features.zh.md
+index f1ef3ce7..1f71c222 100644
+--- a/Documentation/features.zh.md
++++ b/Documentation/features.zh.md
+@@ -35,7 +35,7 @@ section 时，`tools/boards.py check` 拒绝它；`tools/boards.py status NAME`
+ | `touch-ft5x06` | `pins { }` | `touch-i2c { }`：`sda`、`scl`、`interrupt`、`reset`、`address`、`contacts`、`coordinates` | `touchscreen=-1` 只观察；`touchscreen=1` |
+ | `bluetooth-wcn6750` | `pins { }`；`clocks { }`；`rpmh { }` | `bt-wcn6750 { }`：`serial-engine`、`wrapper` | `bt=-1` 只观察；`bt=1` 识别控制器；`bt=2` 是给 Darwin 用的蓝牙 |
+ | `bluetooth-wcn3990` | `pins { }`；`clocks { }`；`rpmh { }` | 无 | `bt=-1` 只观察；`bt=1` 识别控制器；`bt=2` 是给 Darwin 用的蓝牙 |
+-| `speaker-wcd9340` | `pins { }`；`rpmh { }`；`smmu { }`：`audio-stream`；`slimbus { }` | 无 | `slim=2` 只观察；`sound=N` 配合 `adsp=1 dsp_audio=1` |
++| `speaker-wcd9340` | `pins { }`；`rpmh { }`；`smmu { }`：`audio-stream`；`slimbus { }` | 无 | `slim=2` 只观察；`sound=N` 配合 `dsp_audio=1` |
+ 
+ 亮度（`backlight { }`）、温度下限（`thermal { }`）、PMIC 的时钟（`rtc { }`，需要 SoC 文件中有 `spmi { }`）以及
+ 允许写入的分区（`storage { }`）不是功能：板子给出相应的 section 就拥有它们。`display-scan` 也跟随视频模式面板的
+diff --git a/MAINTAINERS b/MAINTAINERS
+index 86eed78c..aec78468 100644
+--- a/MAINTAINERS
++++ b/MAINTAINERS
+@@ -35,6 +35,7 @@ F:	drivers/board/wcd9340.c
+ F:	drivers/board/mic.c
+ F:	drivers/board/guard.c
+ F:	drivers/board/adsp.c
++F:	drivers/board/adsp_audio.c
+ F:	components/audio/
+ F:	include/board/audio.h
+ T:	workbench/audio_device_test.c
+@@ -46,6 +47,7 @@ T:	workbench/slimbus_test.c
+ T:	workbench/wcd9340_test.c
+ T:	workbench/mic_driver_test.c
+ T:	workbench/adsp_driver_test.c
++T:	workbench/adsp_audio_driver_test.c
+ T:	workbench/guard_test.c
+ D:	Documentation/drivers.md
+ K:	speaker-aw88261, speaker-wcd9340, mic-wcd938x, adsp; sound=, adsp=, slim=, dsp_audio=
+diff --git a/drivers/board/Kconfig b/drivers/board/Kconfig
+index 8ebc4a6d..b2fb9e76 100644
+--- a/drivers/board/Kconfig
++++ b/drivers/board/Kconfig
+@@ -256,7 +256,7 @@ config AUDIO_DSP
+ 	  battery manager's details (board/adsp.c with board/sound.c and board/mic.c, adsp=1); with sensors=1 the
+ 	  sensor hub on the same DSP, its registry served over FastRPC: the motion, light and proximity sensors, steps
+ 	  (board/ssc.c, board/fastrpc.c). On an SM8150 with a WCD9340 codec the speaker's path is over the DSP's SLIMbus
+-	  (board/slimbus.c, board/wcd9340.c, dsp_audio=1).
++	  (board/slimbus.c, board/wcd9340.c), and that DSP runs beside the sensor DSP (board/adsp_audio.c, dsp_audio=1).
+ 
+ config MODEM_SM7325
+ 	bool "SM7325's modem: started, its file systems, the SIM, data through the IPA"
+diff --git a/drivers/board/adsp.c b/drivers/board/adsp.c
+index ccd3f19b..6d65029b 100644
+--- a/drivers/board/adsp.c
++++ b/drivers/board/adsp.c
+@@ -110,6 +110,19 @@
+ extern lck_mtx_t hakios_aop_mailbox_lock;
+ extern lck_mtx_t hakios_smem_alloc_lock;
+ 
++/* which of the two copies this is (board/adsp_audio.c), and what the first calls of the second */
++#ifdef HAKIOS_ADSP_AUDIO_COPY
++#define AUDIO_COPY              true
++#else
++#define AUDIO_COPY              false
++#endif
++extern void hakios_audio_dsp_init(void);
++extern void hakios_audio_dsp_stop(void);
++extern void hakios_audio_dsp_quiesce(void);
++extern void hakios_audio_dsp_apr_events(hakios_apr_events_t handler);
++extern bool hakios_audio_dsp_apr(uint8_t service, uint16_t port, uint32_t token, uint32_t opcode, const void *payload, uint32_t length,
++    uint32_t ms, struct hakios_apr_answer *answer);
++
+ static LCK_GRP_DECLARE(adsp_lock_group, "hakios-adsp");
+ 
+ #define STEPS                   11
+@@ -131,6 +144,12 @@ static bool quiet;
+ static void
+ say_line(const char *line, bool aloud)
+ {
++	char marked[420];
++
++	if (AUDIO_COPY) {                       /* (whose line it is) */
++		snprintf(marked, sizeof(marked), "audio %s", line);
++		line = marked;
++	}
+ 	if (leaving) {
+ 		for (const char *c = line; *c != 0; c++) {
+ 			loader_log_putc(*c);
+@@ -269,8 +288,7 @@ put(struct block *b, const char *name, uint32_t offset, uint32_t value)
+  * Which DSP this is: the audio DSP of an SM7325, whose numbers these are; or an SM8150's sensor DSP, the SLPI, in the
+  * same way of starting and linking a Qualcomm DSP (the board's "slpi-sm8150": hakios_adsp_init()). The SM8150 has its
+  * sensor hub on a processor of its own, where the SM7325 has it in a domain of the audio DSP.
+- * ponytail: one DSP a boot. A board that is to have its SM8150's audio DSP beside the SLPI needs this file's state twice,
+- * not just the numbers of one of the two.
++ * This file runs one of them. An SM8150's audio DSP beside its SLPI is its second copy, board/adsp_audio.c.
+  */
+ static struct {
+ 	const char *file;                       /* its image: FILE.mdt, FILE.b00 ...; and its name to the always-on processor */
+@@ -2665,6 +2683,9 @@ hakios_adsp_apr(uint8_t service, uint16_t port, uint32_t token, uint32_t opcode,
+ 	bool answered = false;
+ 	int error;
+ 
++	if (!AUDIO_COPY && hakios_board_has(HAKIOS_HAS_SLPI_SM8150)) {
++		return hakios_audio_dsp_apr(service, port, token, opcode, payload, length, ms, answer);
++	}
+ 	if (length > sizeof(packet) - sizeof(*header) || !glink.channel[CHANNEL_APR].open) {
+ 		return false;
+ 	}
+@@ -2725,6 +2746,9 @@ hakios_adsp_apr(uint8_t service, uint16_t port, uint32_t token, uint32_t opcode,
+ void
+ hakios_adsp_apr_events(hakios_apr_events_t handler)
+ {
++	if (!AUDIO_COPY && hakios_board_has(HAKIOS_HAS_SLPI_SM8150)) {
++		hakios_audio_dsp_apr_events(handler);
++	}
+ 	apr_events = handler;
+ }
+ 
+@@ -3031,7 +3055,7 @@ link_thread(__unused void *parameter, __unused wait_result_t result)
+ 	bzero(&last, sizeof(last));
+ 	dsp_words(&last);
+ 	while (link_wanted) {
+-		sleep_us(1000);
++		sleep_us(AUDIO_COPY ? 4000 : 1000);     /* (the sound's periods are 20 ms, eight of them queued) */
+ 		doorbells();
+ 		if (dsp_words(&words) && memcmp(&words, &last, sizeof(words)) != 0) {
+ 			last = words;
+@@ -3075,6 +3099,8 @@ link_thread(__unused void *parameter, __unused wait_result_t result)
+ 				lck_mtx_unlock(&qrtr_calling);
+ 			} else if (from == CHANNEL_PMIC) {
+ 				battmgr_input(packet->data, packet->length);
++			} else if (from == CHANNEL_FASTRPC && AUDIO_COPY) {
++				/* (the sensors' domain is the other DSP's) */
+ 			} else if (from == CHANNEL_FASTRPC) {
+ 				hakios_fastrpc_input(packet->data, packet->length);
+ 			} else {
+@@ -3323,12 +3349,15 @@ steps_over(uint32_t done)
+ void
+ hakios_adsp_stop(void)
+ {
+-	battmgr_stop();
+-	hakios_ssc_dsp_down();                 /* (the sensors' streams stopped and their port given back first) */
+-	hakios_fastrpc_dsp_down();             /* (and the sensors' domain no longer served) */
+-	hakios_sound_dsp_down();               /* the amplifiers, the stream and the port first, while the DSP still listens */
+-	hakios_slimbus_dsp_down();             /* (then the bus the codec is on: the amplifier was stopped over it) */
+-	hakios_mic_dsp_down();                 /* ... and the microphones' path: its stream, its votes and clocks, the codec */
++	if (!AUDIO_COPY) {
++		battmgr_stop();
++		hakios_ssc_dsp_down();         /* (the sensors' streams stopped and their port given back first) */
++		hakios_fastrpc_dsp_down();     /* (and the sensors' domain no longer served) */
++		hakios_sound_dsp_down();       /* the amplifiers, the stream and the port first, while the DSP still listens */
++		hakios_slimbus_dsp_down();     /* (then the bus the codec is on: the amplifier was stopped over it) */
++		hakios_mic_dsp_down();         /* ... and the microphones' path: its stream, its votes and clocks, the codec */
++		hakios_audio_dsp_stop();       /* (and an SM8150's audio DSP) */
++	}
+ 	lck_mtx_lock(&dsp_lock);
+ 	if (dsp_started) {
+ 		unsigned services = 0;
+@@ -3351,7 +3380,10 @@ hakios_adsp_stop(void)
+ void
+ hakios_adsp_quiesce(void)
+ {
+-	hakios_sound_quiesce();                /* the amplifiers off, whatever the DSP's state */
++	if (!AUDIO_COPY) {
++		hakios_sound_quiesce();        /* the amplifiers off, whatever the DSP's state */
++		hakios_audio_dsp_quiesce();
++	}
+ 	if (!dsp_started) {
+ 		return;
+ 	}
+@@ -3401,8 +3433,13 @@ whole_thread(__unused void *parameter, __unused wait_result_t result)
+ 	} else if (step == dsp.steps && dsp_started) {
+ 		tell("adsp: THE AUDIO DSP IS UP AND LINKED, its audio services up (APR), %llu ms after the kernel began on it (the "
+ 		    "root's waited for included): node %u, %u services; it stays on\n", (now_us() - began) / 1000, qrtr_peer, services);
+-		hakios_slimbus_dsp_up(&qrtr_ops);      /* (boot-arg slim=N: the bus an SM8150's codec is on, board/slimbus.c) */
++		if (AUDIO_COPY) {
++			hakios_slimbus_dsp_up(&qrtr_ops);      /* (boot-arg slim=N: the bus an SM8150's codec is on, board/slimbus.c) */
++		}
+ 		hakios_sound_dsp_up();         /* (boot-arg sound=N: the speakers' path, board/sound.c) */
++		if (AUDIO_COPY) {
++			thread_terminate(current_thread());     /* (the microphones, the battery and the sensors are not its) */
++		}
+ 		hakios_mic_dsp_up();           /* (boot-arg mic=N: the microphones' path, board/mic.c) */
+ 		battmgr_start();                /* (how the battery is, from the DSP; battmgr=0: not asked) */
+ 		hakios_fastrpc_dsp_up();        /* (boot-arg sensors=1: its sensors' domain served its files: board/fastrpc.c) */
+@@ -3419,13 +3456,23 @@ void
+ hakios_adsp_init(void)
+ {
+ 	const struct hakios_board *board = hakios_board();
+-	bool slpi = hakios_board_has(HAKIOS_HAS_SLPI_SM8150), audio = false;
++	bool slpi = hakios_board_has(HAKIOS_HAS_SLPI_SM8150);
+ 	uint32_t on = 0;
+ 	thread_t thread;
+ 
+-	PE_parse_boot_argn("adsp_step", &last_step, sizeof(last_step));
+-	if (last_step == 0 && (!PE_parse_boot_argn("adsp", &on, sizeof(on)) || on != 1)) {
+-		return;
++	if (!AUDIO_COPY && slpi) {
++		hakios_audio_dsp_init();
++	}
++	if (AUDIO_COPY) {
++		/* boot-arg dsp_audio=1: an SM8150's audio DSP as well, beside its sensor DSP (adsp=1) or without it */
++		if (!PE_parse_boot_argn("dsp_audio", &on, sizeof(on)) || on != 1) {
++			return;
++		}
++	} else {
++		PE_parse_boot_argn("adsp_step", &last_step, sizeof(last_step));
++		if (last_step == 0 && (!PE_parse_boot_argn("adsp", &on, sizeof(on)) || on != 1)) {
++			return;
++		}
+ 	}
+ 	if (!(hakios_board_has(HAKIOS_HAS_ADSP) || slpi) || board->adsp.firmware == NULL || board->adsp.memory == 0 ||
+ 	    board->adsp.memory_size == 0) {
+@@ -3433,6 +3480,10 @@ hakios_adsp_init(void)
+ 		    "no \"adsp\" or \"slpi-sm8150\" with an adsp { } section\n");
+ 		return;
+ 	}
++	if (AUDIO_COPY && board->adsp.audio_memory == 0) {
++		tell("adsp: dsp_audio=1: this board's adsp { } has no audio-memory: the audio DSP is not brought up\n");
++		return;
++	}
+ 	if (board->rpmh.cmd_db == 0 || board->rpmh.rsc == 0 || board->ipc.aoss == 0 ||
+ 	    (slpi ? board->ipc.apcs : board->ipc.ipcc) == 0 || board->ipc.smem == 0 || board->ipc.smem_lock == 0) {
+ 		printf("adsp: disabled: the SoC file does not say where RPMh and the way to the other processors are (rpmh { }, "
+@@ -3445,18 +3496,9 @@ hakios_adsp_init(void)
+ 		/* (and its qcom,lpass@17300000, qcom,smp2p-adsp, qcom,glink/adsp: label "lpass") */
+ 		__typeof__(dsp) sm8150_adsp = { "adsp", 2, 429, 443, 423, 1, STEPS, 8, 10, true, { "cx.lvl", NULL } };
+ 
+-		/*
+-		 * boot-arg dsp_audio=1: on an SM8150 the audio DSP is brought up, in the sensor DSP's place (one DSP a boot: with
+-		 * sound there is no posture).
+-		 */
+-		audio = PE_parse_boot_argn("dsp_audio", &on, sizeof(on)) && on == 1;
+-		if (audio && board->adsp.audio_memory == 0) {
+-			tell("adsp: dsp_audio=1: this board's adsp { } has no audio-memory: no DSP is brought up\n");
+-			return;
+-		}
+-		dsp = audio ? sm8150_adsp : sm8150_slpi;
++		dsp = AUDIO_COPY ? sm8150_adsp : sm8150_slpi;
+ 		apcs.phys = board->ipc.apcs;
+-		tell("adsp: this is the SM8150's %s\n", audio ? "audio DSP" :
++		tell("adsp: this is the SM8150's %s\n", AUDIO_COPY ? "audio DSP" :
+ 		    "sensor DSP, the SLPI: what the lines below call the audio DSP");
+ 	}
+ 	rsc.phys = board->rpmh.rsc;
+@@ -3466,7 +3508,7 @@ hakios_adsp_init(void)
+ 	adsp_firmware = board->adsp.firmware;
+ 	adsp_memory = board->adsp.memory;
+ 	adsp_memory_size = board->adsp.memory_size;
+-	if (audio) {
++	if (AUDIO_COPY) {
+ 		adsp_memory = board->adsp.audio_memory;
+ 		adsp_memory_size = board->adsp.audio_memory_size;
+ 	}
+diff --git a/drivers/board/adsp_audio.c b/drivers/board/adsp_audio.c
+new file mode 100644
+index 00000000..411fce6f
+--- /dev/null
++++ b/drivers/board/adsp_audio.c
+@@ -0,0 +1,21 @@
++/*
++ * An SM8150's audio DSP, beside its sensor DSP: board/adsp.c compiled a second time, so that each of the two has a state
++ * and a link of its own. That file's hakios_adsp_ functions are, in this copy, hakios_audio_dsp_; the first copy calls them
++ * where they are for the sound. What the two DSPs share -- the always-on processor's mailbox, the shared memory's
++ * allocator, RPMh's slots -- is behind locks that both copies take.
++ *
++ * Boot-arg dsp_audio=1 on a board with "slpi-sm8150" and adsp { audio-memory }; sound=N then plays (board/sound.c).
++ */
++#define HAKIOS_ADSP_AUDIO_COPY
++#define hakios_adsp_fw_file             hakios_audio_dsp_fw_file
++#define hakios_adsp_fw_free             hakios_audio_dsp_fw_free
++#define hakios_adsp_qrtr                hakios_audio_dsp_qrtr
++#define hakios_adsp_fastrpc_open        hakios_audio_dsp_fastrpc_open
++#define hakios_adsp_fastrpc_send        hakios_audio_dsp_fastrpc_send
++#define hakios_adsp_apr                 hakios_audio_dsp_apr
++#define hakios_adsp_apr_events          hakios_audio_dsp_apr_events
++#define hakios_adsp_apr_events_second   hakios_audio_dsp_apr_events_second
++#define hakios_adsp_init                hakios_audio_dsp_init
++#define hakios_adsp_stop                hakios_audio_dsp_stop
++#define hakios_adsp_quiesce             hakios_audio_dsp_quiesce
++#include "adsp.c"
+diff --git a/kernel/patches/0001-build.patch b/kernel/patches/0001-build.patch
+index 9a1606a2..0b06a0a1 100644
+--- a/kernel/patches/0001-build.patch
++++ b/kernel/patches/0001-build.patch
+@@ -82,7 +82,7 @@ diff --git a/bsd/conf/Makefile.arm64 b/bsd/conf/Makefile.arm64
+ diff --git a/bsd/conf/files b/bsd/conf/files
+ --- a/bsd/conf/files
+ +++ b/bsd/conf/files
+-@@ -108,6 +108,66 @@ bsd/dev/munge.c 			optional config_requires_u32_munging
++@@ -108,6 +108,67 @@ bsd/dev/munge.c 			optional config_requires_u32_munging
+  bsd/dev/unix_startup.c			standard
+  
+  bsd/dev/monotonic.c         optional config_cpu_counters
+@@ -133,6 +133,7 @@ diff --git a/bsd/conf/files b/bsd/conf/files
+ +bsd/dev/board/mic.c	standard
+ +bsd/dev/board/wifi.c	standard
+ +bsd/dev/board/adsp.c	standard
+++bsd/dev/board/adsp_audio.c	standard
+ +bsd/dev/board/image.c	standard
+ +bsd/dev/board/virtio_blk.c	standard
+ +bsd/dev/board/sparse.c	standard
+diff --git a/tools/boards.py b/tools/boards.py
+index 49e081bf..48d7eacd 100755
+--- a/tools/boards.py
++++ b/tools/boards.py
+@@ -234,7 +234,7 @@ FEATURE_BOOTARGS = {
+     'touch-ft5x06': 'touchscreen=-1 looks; touchscreen=1',
+     'touch-spi-hid': 'touchscreen=-1 looks; touchscreen=1',
+     'speaker-aw88261': 'speaker_probe=N looks; sound=N with adsp=1',
+-    'speaker-wcd9340': 'slim=2 looks; sound=N with adsp=1 dsp_audio=1',
++    'speaker-wcd9340': 'slim=2 looks; sound=N with dsp_audio=1',
+     'haptic-aw86927': 'haptic=N',
+     'imu-lsm6dso': 'sensors=1 looks; sensors=2 follows the orientation',
+     'imu-bmi160': 'sensors=1 looks; sensors=2 follows the orientation',
+diff --git a/workbench/adsp_audio_driver_test.c b/workbench/adsp_audio_driver_test.c
+new file mode 100644
+index 00000000..556615e3
+--- /dev/null
++++ b/workbench/adsp_audio_driver_test.c
+@@ -0,0 +1,6 @@
++/*
++ * The audio DSP's driver in its second copy (drivers/board/adsp_audio.c), which runs an SM8150's audio DSP beside its sensor
++ * DSP: the scenarios of adsp_driver_test.c, on that copy.
++ */
++#define ADSP_DRIVER     "board/adsp_audio.c"
++#include "adsp_driver_test.c"
+diff --git a/workbench/adsp_driver_test.c b/workbench/adsp_driver_test.c
+index 94bef8f5..c7466c54 100644
+--- a/workbench/adsp_driver_test.c
++++ b/workbench/adsp_driver_test.c
+@@ -137,7 +137,33 @@ void loader_return(void) { }
+ #define HAKIOS_MMIO_TEST 1
+ #include "board/board.c"
+ #define get adsp_get
+-#include "board/adsp.c"
++#ifndef ADSP_DRIVER
++#define ADSP_DRIVER     "board/adsp.c"          /* (adsp_audio_driver_test.c: its second copy) */
++#endif
++#include ADSP_DRIVER
++
++#ifndef HAKIOS_ADSP_AUDIO_COPY
++/* the second copy of the driver, for an SM8150's audio DSP (board/adsp_audio.c): what the first asks of it */
++static unsigned second_inits, second_stops, second_quiesces, second_aprs;
++static hakios_apr_events_t second_events;
++static bool
++an_events_handler(uint8_t service __unused, uint16_t port __unused, uint32_t opcode __unused, uint32_t token __unused,
++    const uint32_t *payload __unused, uint32_t length __unused)
++{
++	return false;
++}
++void hakios_audio_dsp_init(void) { second_inits++; }
++void hakios_audio_dsp_stop(void) { second_stops++; }
++void hakios_audio_dsp_quiesce(void) { second_quiesces++; }
++void hakios_audio_dsp_apr_events(hakios_apr_events_t handler) { second_events = handler; }
++bool
++hakios_audio_dsp_apr(uint8_t service __unused, uint16_t port __unused, uint32_t token __unused, uint32_t opcode, const void *payload __unused,
++    uint32_t length __unused, uint32_t ms __unused, struct hakios_apr_answer *answer __unused)
++{
++	second_aprs++;
++	return opcode == 0x1234;
++}
++#endif
+ #undef get
+ #undef printf
+ 
+@@ -671,12 +697,9 @@ slpi_leaves_our_queue(void)
+ 	CHECK(smem_u32(OURS_WITH_ADSP + offsetof(struct smem_partition, free_uncached)) == after.free_uncached, "not made twice");
+ }
+ 
+-/*
+- * Which of an SM8150's two DSPs is brought up (adsp=1): the sensor DSP, from the board file's memory; with dsp_audio=1 the
+- * audio DSP, with its own numbers, its one rail, its own memory, and the steps that go on to its audio services.
+- */
++/* an SM8150 with both its DSPs described */
+ static void
+-one_of_two(const char *args, bool audio)
++two_dsps(const char *args)
+ {
+ 	static struct hakios_board duo;
+ 
+@@ -693,23 +716,73 @@ one_of_two(const char *args, bool audio)
+ 	fake_delay_divisor = 1;                 /* (its thread waits for the root, and this scenario is over before that) */
+ 	boot_args = args;
+ 	hakios_adsp_init();
++}
++
++/* what each copy of the driver brings up there: its own DSP alone, with that one's numbers, rails, memory and steps */
++static void
++its_dsp_of_two(void)
++{
++	two_dsps("adsp=1 dsp_audio=1");
+ 	CHECK(logged("is being brought up"), "begun: %s", log_text);
+-	CHECK(strcmp(dsp.file, audio ? "adsp" : "slpi") == 0 && last_step == (audio ? STEPS : 10u), "%s, %u steps", dsp.file, last_step);
+-	CHECK(adsp_memory == (audio ? 0x8be00000u : 0x97300000u) && adsp_memory_size == (audio ? 0x01a00000u : 0x01400000u),
++	CHECK(strcmp(dsp.file, AUDIO_COPY ? "adsp" : "slpi") == 0 && last_step == (AUDIO_COPY ? STEPS : 10u), "%s, %u steps", dsp.file,
++	    last_step);
++	CHECK(adsp_memory == (AUDIO_COPY ? 0x8be00000u : 0x97300000u) && adsp_memory_size == (AUDIO_COPY ? 0x01a00000u : 0x01400000u),
+ 	    "its memory: %#x", (unsigned)adsp_memory);
+-	CHECK(dsp.apcs_glink == (audio ? 8u : 24u) && dsp.apcs_smp2p == (audio ? 10u : 26u), "its doorbells");
+-	CHECK(strcmp(dsp.rails[0], audio ? "cx.lvl" : "lcx.lvl") == 0 && (dsp.rails[1] == NULL) == audio, "its rails: %s", dsp.rails[0]);
++	CHECK(dsp.host == (AUDIO_COPY ? 2 : 3) && dsp.apcs_glink == (AUDIO_COPY ? 8u : 24u) && dsp.apcs_smp2p == (AUDIO_COPY ? 10u : 26u),
++	    "its doorbells");
++	CHECK(strcmp(dsp.rails[0], AUDIO_COPY ? "cx.lvl" : "lcx.lvl") == 0 && (dsp.rails[1] == NULL) == AUDIO_COPY, "its rails: %s",
++	    dsp.rails[0]);
++	CHECK(logged("audio adsp:") == AUDIO_COPY, "whose lines they are: %s", log_text);
+ }
+ 
+-static void sensor_dsp(void) { one_of_two("adsp=1", false); }
+-static void audio_dsp(void) { one_of_two("adsp=1 dsp_audio=1", true); }
++/* each is asked for by its own boot argument */
++static void
++the_other_alone(void)
++{
++	two_dsps(AUDIO_COPY ? "adsp=1" : "dsp_audio=1");
++	CHECK(!logged("brought up") && last_step == 0, "nothing of this one: %s", log_text);
++#ifdef HAKIOS_ADSP_AUDIO_COPY
++	{
++		struct hakios_board one = *hakios_board();
++
++		one.adsp.audio_memory = 0;
++		found = &one;
++		boot_args = "dsp_audio=1";
++		hakios_adsp_init();
++		CHECK(logged("has no audio-memory") && last_step == 0, "nor without its memory: %s", log_text);
++	}
++#else
++	CHECK(second_inits == 1, "the second copy is asked, whatever this one does");
++#endif
++}
++
++#ifndef HAKIOS_ADSP_AUDIO_COPY
++/* what the sound asks of "the audio DSP" is the second copy's there, and this copy's on a SoC with one */
++static void
++sound_goes_to_the_audio_dsp(void)
++{
++	two_dsps("");
++	CHECK(hakios_adsp_apr(4, 0, 0, 0x1234, NULL, 0, 100, NULL) && second_aprs == 1, "a command");
++	hakios_adsp_apr_events(an_events_handler);
++	CHECK(second_events == an_events_handler, "who hears its events");
++	hakios_adsp_stop();
++	hakios_adsp_quiesce();
++	CHECK(second_stops == 1 && second_quiesces == 1, "stopped with this one: %u, %u", second_stops, second_quiesces);
++	phone();
++	found = NULL;
++	CHECK(!hakios_adsp_apr(4, 0, 0, 0x1234, NULL, 0, 0, NULL) && second_aprs == 1, "a phone with one DSP: %u", second_aprs);
++}
++#endif
+ 
+ static const struct {
+ 	const char *name;
+ 	void (*run)(void);
+ } scenarios[] = {
+-	{ "sensor_dsp", sensor_dsp },
+-	{ "audio_dsp", audio_dsp },
++	{ "its_dsp_of_two", its_dsp_of_two },
++	{ "the_other_alone", the_other_alone },
++#ifndef HAKIOS_ADSP_AUDIO_COPY
++	{ "sound_goes_to_the_audio_dsp", sound_goes_to_the_audio_dsp },
++#endif
+ 	{ "slpi_leaves_our_queue", slpi_leaves_our_queue },
+ 	{ "slpi_on_apcs", slpi_on_apcs },
+ 	{ "intent_answer_own_channel", intent_answer_own_channel },
+diff --git a/workbench/run.sh b/workbench/run.sh
+index 78d43c60..e02266bf 100755
+--- a/workbench/run.sh
++++ b/workbench/run.sh
+@@ -144,7 +144,7 @@ scenarios() {
+ 		timeout 120 $runner "$binary" "$scenario" || failed=1
+ 	done
+ }
+-for test in bt_uart_test bt_hci_test bt_qca_test bt_queue_test bt_host_test bt_wcn6750_test bt_wcn3990_test loader_test loader_window_test loader_download_test loader_dsu_test loader_log_partition_test loader_own_partition_test board_test drivers_list_test touch_goodix_wiring_test touch_fts_wiring_test touch_fts_read_test touch_goodix_poll_test touch_reports_test touch_fts_reports_test touch_fts_thread_test touch_ft5x06_test touch_spihid_test geni_se_test geni_i2c_test bq27742_test geni_uart_test geni_spi_test spmi_test cmd_db_test rpmh_test tlmm_test tlmm_tiles_test qcom_cc_test qcom_pll_test qcom_vreg_test qcom_icc_test i2c_gpio_test smem_test glink_queue_test qrtr_frame_test mdt_test ipc_test backlight_driver_test thermal_driver_test cpufreq_driver_test ddr_driver_test buttons_driver_test rtc_driver_test torch_driver_test battery_driver_test plug_watch_test haptic_driver_test imu_driver_test adreno_driver_test cell_driver_test mpss_driver_test nas_test loc_xtra_test speaker_driver_test slimbus_test wcd9340_test scmi_perf_test audio_device_test station_test apple80211_test lx_test camera_wiring_test camera_driver_test sound_driver_test wifi_driver_test mic_driver_test adsp_driver_test fastrpc_driver_test ssc_driver_test sparse_driver_test ufs_driver_test ufs_whitelist_test ufs_native_read_test input_queue_test guard_test gic_v3_irq_test psci_smp_test a64emu_test user_exception_trace_test memory_floor_test sandbox_blastdoor_test drivers_kconfig_test orientation_test sensor_axes_test sensors_test lsm6dso_test bmi160_test example_led_test; do
++for test in bt_uart_test bt_hci_test bt_qca_test bt_queue_test bt_host_test bt_wcn6750_test bt_wcn3990_test loader_test loader_window_test loader_download_test loader_dsu_test loader_log_partition_test loader_own_partition_test board_test drivers_list_test touch_goodix_wiring_test touch_fts_wiring_test touch_fts_read_test touch_goodix_poll_test touch_reports_test touch_fts_reports_test touch_fts_thread_test touch_ft5x06_test touch_spihid_test geni_se_test geni_i2c_test bq27742_test geni_uart_test geni_spi_test spmi_test cmd_db_test rpmh_test tlmm_test tlmm_tiles_test qcom_cc_test qcom_pll_test qcom_vreg_test qcom_icc_test i2c_gpio_test smem_test glink_queue_test qrtr_frame_test mdt_test ipc_test backlight_driver_test thermal_driver_test cpufreq_driver_test ddr_driver_test buttons_driver_test rtc_driver_test torch_driver_test battery_driver_test plug_watch_test haptic_driver_test imu_driver_test adreno_driver_test cell_driver_test mpss_driver_test nas_test loc_xtra_test speaker_driver_test slimbus_test wcd9340_test scmi_perf_test audio_device_test station_test apple80211_test lx_test camera_wiring_test camera_driver_test sound_driver_test wifi_driver_test mic_driver_test adsp_driver_test adsp_audio_driver_test fastrpc_driver_test ssc_driver_test sparse_driver_test ufs_driver_test ufs_whitelist_test ufs_native_read_test input_queue_test guard_test gic_v3_irq_test psci_smp_test a64emu_test user_exception_trace_test memory_floor_test sandbox_blastdoor_test drivers_kconfig_test orientation_test sensor_axes_test sensors_test lsm6dso_test bmi160_test example_led_test; do
+ 	source=$HERE/$test.c
+ 	[ -f "$source" ] || source=$EXAMPLES/$test.c
+ 	echo "== $test (host${SANITIZE[0]:+, sanitizers})"

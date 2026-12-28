@@ -30,7 +30,10 @@ dates is `docs/hakios-epsilon.md` of the iOSDUO repository.
 | Brightness | `backlight { type = "soft" }` | soft until DCS is verified |
 | Temperature | `thermal { }` | values from the tree; not tried |
 | GPU (Adreno 640) | `gpu-a660`, `gpu { }` / `adreno=22 adreno_return=1` | uncommitted HakiOS A640 branches in `adreno.c`; seen on the phone 2026-12-19: all 22 steps, a GPU-filled picture on the panel. Not yet kept for iOS (`gpu=1 metal=1`), no Metal |
-| Second panel, sound, camera, Wi-Fi, haptics | | later milestones |
+| Wi-Fi (WCN3998) | `modem-sm8150`, `wifi-wcn3990` / `--modem 10 --wifi` | seen on the phone 2026-12-21: joined from Settings, Safari loads pages |
+| Bluetooth (WCN3998) | `bluetooth-wcn3990` / `bt=2` (`--bluetooth`) | seen on the phone 2026-12-27: firmware taken, `bluetoothd` connected, devices found from Settings; a connection to one not yet confirmed |
+| Speaker | `speaker-wcd9340`, `slimbus { }` / `dsp_audio=1 sound=4` (`--audio`) | heard on the phone 2026-12-27, from RAM: what iOS plays; together with the sensor DSP not run on the phone yet |
+| Second panel, microphones, camera, haptics | | later milestones |
 
 ## Where the values come from
 

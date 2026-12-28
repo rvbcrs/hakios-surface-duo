@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: rvbcrs <11782065+rvbcrs@users.noreply.github.com>
 Date: Sat, 26 Dec 2026 13:07:55 +0100
-Subject: [PATCH 52/53] cpufreq: the small cores stay parked through a short
+Subject: [PATCH 52/63] cpufreq: the small cores stay parked through a short
  burst while the interface moves
 
 One busy look of 8 ms gave them back, and the window server's next draws ran there at a quarter of the speed. While the

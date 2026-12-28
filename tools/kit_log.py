@@ -5,8 +5,9 @@ addresses, positions, serial numbers. It goes by the shape of a line or a value,
 """
 import re
 
-# Whole lines: they are about networks and places, and a name in them has no shape of its own.
-LINES = re.compile(rb'WiFiScanObserver|(?i:ssid)|\$G[A-Z]{4},|\bwifid\[|(?:^|\| )(?:lx|loc|apple80211): ')
+# Whole lines: they are about networks, places and devices nearby, and a name in them has no shape of its own.
+LINES = re.compile(rb'WiFiScanObserver|(?i:ssid)|\$G[A-Z]{4},|\b(?:wifid|bluetoothd|audioaccessoryd|sharingd|rapportd|nearbyd)\['
+                   rb'|(?:^|\| )(?:lx|loc|apple80211): |\bbt: [<>=~]#')          # (the last: Bluetooth's packets, in bytes)
 HEX2 = rb'[0-9a-fA-F]{2}'
 VALUES = [(re.compile(pattern), instead) for pattern, instead in (
     (rb'\b[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}\b', b'<guid>'),

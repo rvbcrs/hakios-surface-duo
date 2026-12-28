@@ -12,13 +12,15 @@ take, with the waiting sped up.
 
 This is a **test release**: it runs on one phone, ours. Read "Before you begin", for some of it cannot be done afterwards.
 
-It is also still a **first raw version**: we made it work, and have only begun to make it fast. On our phone release 0.2 shows
-about 50 frames a second on average while something moves, on a screen that can do 60; release 0.1 showed 38 in the same test.
-Most frames come on time, and one in five is late, which you see as a hitch. (Counted in the log on 26 December 2026, in one
-test run of each: it moves Settings, the home screen's pages and the notifications, 14 and 20 seconds of movement, with iOS
-started from the computer. Two runs of one version differ by a few frames a second.) The graphics chip runs at its full speed
-for it, and the phone may get warmer before it slows down: 78 °C inside, where that was 70. What this costs the battery is not
-measured.
+It is also still a **first raw version**: we made it work, and are still making it fast. In our test release 0.3 shows about 52
+frames a second on average while something moves, on a screen that can do 60; release 0.2 showed 50 and release 0.1 showed 38. Where the
+picture moves without a stop it now reaches 60. Opening and closing an app is where it still falls behind most, and you see that
+as a hitch. (Counted in the log on 26 and 27 December 2026, with iOS started from the computer: the home screen, its pages and the
+notifications, and for 0.3 Settings as well. Two runs of one version differ by a few frames a second.) The graphics chip runs at
+its full speed for it, and the phone may get warmer before it slows down: 78 °C inside, where that was 70 in release 0.1. What
+this costs the battery is not measured.
+
+New in 0.3: sound from the speaker, Bluetooth as far as the table below says, and fewer hitches.
 
 ## Before you begin
 
@@ -33,14 +35,18 @@ you want to keep. If the bootloader is still locked, unlocking it erases the pho
 
 | Seen working on our phone | Not working |
 | --- | --- |
-| Both screens, unfolded and folded back; turning | Sound |
-| Touch | Bluetooth |
-| Wi-Fi, Safari | Camera |
-| 3D graphics (Metal) | Calls, SMS and mobile data |
-| Power button, closing the phone, Auto-Lock, turning iOS off | The volume keys show their level, but nothing plays |
+| Both screens, unfolded and folded back; turning | Camera |
+| Touch | Calls, SMS and mobile data |
+| Wi-Fi, Safari | The microphones and the earpiece |
+| 3D graphics (Metal) | |
+| Sound from the speaker, and the volume keys | |
+| Bluetooth: it finds devices. A connection is not confirmed yet, and sound over Bluetooth is untried | |
+| Power button, closing the phone, Auto-Lock, turning iOS off | |
 | Battery level, charging | |
 
 Expect crashes and slow moments. Do not use it as your only phone.
+
+The speaker is quieter than under Android. Nothing measures its temperature yet, so we keep its power low instead.
 
 **4. Your data is not protected.** The data volume is not encrypted, and most of Apple's security is switched off. Put
 nothing on it that others may not see.
@@ -52,6 +58,8 @@ own risk.
 
 **7. Nobody has seen these yet.** If you do one of them you are the first; please tell us how it went.
 
+- Sound, folding and Bluetooth in one start, as this release has them. We have seen sound and Bluetooth with the fold sensor
+  off, and folding with the sound off. If the display stops folding or turning by itself, that is why: tell us.
 - A first installation over Android with this kit, guided or by hand. On our phone the guide has brought iOS up to date, which
   goes the same way but for the erasing.
 - A phone that uses slot a. Ours uses slot b.

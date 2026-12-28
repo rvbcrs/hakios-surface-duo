@@ -1,0 +1,1113 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: rvbcrs <11782065+rvbcrs@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 09:52:13 +0100
+Subject: [PATCH 57/63] arcturus: the window server waits less for memory,
+ shaders and uploads
+
+What held a frame up while the window server encoded it, on a Surface Duo:
+
+- compiled stages are read into memory at the start (64 MB at most) and answered from there; the name of a stage is
+  hashed 8 bytes at a time
+- programs share buffers of 1 MB instead of one buffer each
+- buffer sizes in eight steps between powers of two; from 1 MB on a pooled buffer up to twice the size will do; the
+  window server's pool is 256 MB
+- a private render target or a memoryless texture starts undefined and is not cleared first
+- uploads of 1 MB and more are copied by four threads
+- the test switches that are files in /private/var/tmp are looked for with metal_files=1 alone: six lookups in one
+  frame, which once took 45 ms
+
+Refreshes lost to encoding in the test's second round: 52 before, 10 to 16 after.
+---
+ .../include/arcturus-engine/arcturus_engine.h |  13 +-
+ .../include/arcturus-engine/command.hpp       |  20 +++-
+ .../include/arcturus-engine/compiler.hpp      |   5 +
+ .../arcturus/include/arcturus-engine/gpu.hpp  |   3 +
+ .../include/arcturus-engine/texture.hpp       |   2 +
+ graphics/arcturus/runtime/ArcturusEngineCA.m  | 112 ++++++++++++++----
+ graphics/arcturus/src/c_api.cpp               |  21 +++-
+ graphics/arcturus/src/command.cpp             |  65 ++++++----
+ graphics/arcturus/src/compiler.cpp            |  63 +++++++++-
+ graphics/arcturus/src/gpu.cpp                 |  17 ++-
+ graphics/arcturus/src/texture.cpp             |  26 +++-
+ graphics/arcturus/validation/command_test.cpp |  66 +++++++++++
+ .../arcturus/validation/compiler_test.cpp     |  58 +++++++++
+ graphics/arcturus/validation/render_test.cpp  |  45 ++++++-
+ graphics/arcturus/validation/texture_test.cpp |  46 +++++++
+ 15 files changed, 493 insertions(+), 69 deletions(-)
+
+diff --git a/graphics/arcturus/include/arcturus-engine/arcturus_engine.h b/graphics/arcturus/include/arcturus-engine/arcturus_engine.h
+index 0f298442..5e2f4868 100644
+--- a/graphics/arcturus/include/arcturus-engine/arcturus_engine.h
++++ b/graphics/arcturus/include/arcturus-engine/arcturus_engine.h
+@@ -87,6 +87,8 @@ uint64_t arcturus_engine_draw_static_mismatch(uint64_t *checked, char *first, si
+ void arcturus_engine_cb_set_statics_exclude(arcturus_engine_cb *cb, uint32_t blocks);
+ 
+ arcturus_engine_device *arcturus_engine_open(void);
++/* the buffers given back and kept for the next to ask: at most BYTES of them, none larger than ENTRY (gpu.hpp: setPoolLimits) */
++void arcturus_engine_pool_limits(arcturus_engine_device *device, uint64_t bytes, uint64_t entry);
+ /* whether this driver's tables are for a GPU of that chip ID (arcturus_engine_open() refuses any other, with arcturus_engine_error()) */
+ bool arcturus_engine_chip_known(uint32_t chip);
+ /* (for the tests: a device on the fake GPU, which runs the packets in this process) */
+@@ -171,14 +173,18 @@ arcturus_engine_texture *arcturus_engine_texture_new(arcturus_engine_device *dev
+  * alone, what replace and read see are its rows, copied in by the GPU before a draw or a dispatch samples it after they
+  * changed. With RenderTarget usage too, it is a render target the GPU alone draws, clears, copies, samples and fetches,
+  * and it has no rows: replace and read refuse it, as Metal refuses them on a private texture. Never with ShaderWrite (no
+- * kernel stores into UBWC on this GPU). NULL with the reason. */
++ * kernel stores into UBWC on this GPU). UNDEFINED: its contents are, as arcturus_engine_texture_new_memoryless has it.
++ * NULL with the reason. */
+ arcturus_engine_texture *arcturus_engine_texture_new_compressed(arcturus_engine_device *device, unsigned pixel_format, unsigned width, unsigned height,
+-    unsigned usage);
++    unsigned usage, int undefined);
+ /* where a texture's pixels live: 0 its own memory, 1 an IOSurface, 2 a buffer's rows, 3 compressed (with rows of its own) */
+ unsigned arcturus_engine_texture_origin(arcturus_engine_texture *texture);
+ /* ...of LEVELS mip levels (MTLTextureDescriptor.mipmapLevelCount: 1 to floor(log2(max(width, height))) + 1) */
+ arcturus_engine_texture *arcturus_engine_texture_new_levels(arcturus_engine_device *device, unsigned type, unsigned pixel_format,
+     unsigned width, unsigned height, unsigned levels, unsigned usage);
++/* ...whose contents are undefined until something is drawn into it (MTLStorageModeMemoryless): used memory not zeroed */
++arcturus_engine_texture *arcturus_engine_texture_new_memoryless(arcturus_engine_device *device, unsigned type, unsigned pixel_format,
++    unsigned width, unsigned height, unsigned levels, unsigned usage);
+ unsigned arcturus_engine_texture_levels(arcturus_engine_texture *texture);
+ /* a 2D multisample texture (MTLTextureType2DMultisample) of SAMPLES (2 or 4) samples a pixel, a render target; it is
+  * drawn into by a program of the same count (arcturus_engine_program_set_samples) and resolved by arcturus_engine_cb_blit
+@@ -380,6 +386,9 @@ const char *arcturus_engine_compiler_build(void);
+ unsigned arcturus_engine_cache_prune(void);
+ /* the stage cache's generation: its files' names begin with it as 8 hex digits (0: no compiler) */
+ unsigned arcturus_engine_cache_generation(void);
++/* the stage file PATH held in memory from now on, so that no draw waits for the disk (compiler.hpp: stageCachePreload).
++ * TRUSTED: of the read-only seed. 1, or 0 when it was not taken */
++int arcturus_engine_cache_preload(const char *path, int trusted);
+ /* Which of the LENGTH bytes of the fragment function's constant buffer at [[buffer(BINDING)]] its control flow depends on
+  * (compiler.hpp: knownBufferControlBytes): MASK gets LENGTH bytes, 1 where so. 0, or -1 with the reason. */
+ int arcturus_engine_function_control_bytes(const void *fs_bitcode, size_t fs_size, const arcturus_engine_constant *fs_constants,
+diff --git a/graphics/arcturus/include/arcturus-engine/command.hpp b/graphics/arcturus/include/arcturus-engine/command.hpp
+index 5745b0f4..7f76dd10 100644
+--- a/graphics/arcturus/include/arcturus-engine/command.hpp
++++ b/graphics/arcturus/include/arcturus-engine/command.hpp
+@@ -517,7 +517,7 @@ private:
+     // once a draw, was 7-10 us of a draw's 50 on the phone, and CoreAnimation's uber shader is 31 000 words. (The copy
+     // compared is a CPU one: reading the piece back is uncached memory.)
+     struct Uploaded {
+-        std::vector<uint32_t> words;
++        std::shared_ptr<const std::vector<uint32_t>> words;   // (the queue's copy: CommandQueue::Resident)
+         uint64_t gpuAddress;
+     };
+     // the GPU address of K's words in this buffer, uploading them when they are not there; 0 with *WHY when out of memory
+@@ -597,11 +597,18 @@ public:
+     // the visibility streams' memory binned GMEM passes share (render::vscBytes): one is enough, the GPU running one
+     // submission at a time and each pass's binning before its tiles; nullptr with *why
+     std::shared_ptr<Buffer> vscBuffer(std::string* why);
+-    // K's words in a buffer of their own, made the first time a command buffer of this queue draws with them and kept
++    // K's words in the GPU's memory, put there the first time a command buffer of this queue draws with them and kept
+     // for the next: copying them into each command buffer was most of a draw's first cost (CoreAnimation's uber shader is
+     // 124 KB, into write-combined memory). Found by the words' pointer and taken only when every word is the same -- a
+-    // freed program's pointer may come back with other words, and then its entry goes. nullptr with *why.
+-    std::shared_ptr<Buffer> programBuffer(const Kernel& k, std::string* why);
++    // freed program's pointer may come back with other words, and then its entry goes. false with *why.
++    // They lie in a slab, one after the other: a buffer from the kernel for each was most of a frame that met a dozen new
++    // programs. An address is written once in the slab's life, so no instruction the GPU holds of it goes stale.
++    struct Resident {
++        std::shared_ptr<const std::vector<uint32_t>> words;
++        std::shared_ptr<Buffer> buffer;
++        uint64_t gpuAddress = 0;
++    };
++    bool residentProgram(const Kernel& k, Resident* out, std::string* why);
+     // A slab for draw tables (CommandBuffer::piece): one a completed command buffer gave back, zeroed as a new one comes,
+     // or a new one. The kernel's making of a 256 KB buffer, once every 32 draws, was most of a draw's CPU time on the
+     // phone (40 us a draw on a fast core, where the same encoding on the host takes 5).
+@@ -664,9 +671,10 @@ private:
+     std::mutex poolLock_;
+     std::unordered_map<uint64_t, std::vector<std::shared_ptr<Buffer>>> freeBuffers_;   // by size: giveSlabs', giveBuffer's
+     uint64_t freeBytes_ = 0;
+-    struct Resident { std::vector<uint32_t> words; std::shared_ptr<Buffer> buffer; };
+-    std::unordered_multimap<const uint32_t*, Resident> resident_;   // (under lock_) programBuffer's
++    std::unordered_multimap<const uint32_t*, Resident> resident_;   // (under lock_) residentProgram's
+     uint64_t residentBytes_ = 0;
++    std::shared_ptr<Buffer> programSlab_;                            // (under lock_) ... the slab being filled, and how far
++    uint64_t programSlabUsed_ = 0;
+     std::atomic<bool> vscOverflowed_{false};
+     std::vector<std::shared_ptr<Buffer>> private_[2];   // (under lock_) privateMemory's, by layout, the last the current one
+     uint32_t privatePerFiber_[2] = {0, 0};
+diff --git a/graphics/arcturus/include/arcturus-engine/compiler.hpp b/graphics/arcturus/include/arcturus-engine/compiler.hpp
+index 446c7931..24182abc 100644
+--- a/graphics/arcturus/include/arcturus-engine/compiler.hpp
++++ b/graphics/arcturus/include/arcturus-engine/compiler.hpp
+@@ -163,6 +163,11 @@ const char* compilerBuild();
+ uint32_t stageCacheGen();
+ // the stages of the writable cache (ARCTURUS_ENGINE_CACHE) of other builds taken away; how many (stageCacheGeneration)
+ unsigned stageCachePrune();
++// The stage file PATH read into memory for good: a lookup of its name is answered from there from then on, touching no file
++// (the window server's warm-up, so that no draw waits for the disk). TRUSTED: of a read-only seed. false: not one, or it
++// does not hold together, or stageCachePreloaded()'s limit is reached.
++bool stageCachePreload(const std::string& path, bool trusted);
++uint64_t stageCachePreloaded();   // the bytes of the stages held so
+ // Called once for every stage compileStage() is asked for, as it returns (from a cache or compiled): the boot screen's
+ // bar under the logo moves with them (c_api.cpp, the window server only). nullptr: nobody listens.
+ extern void (*stageLookedUp)();
+diff --git a/graphics/arcturus/include/arcturus-engine/gpu.hpp b/graphics/arcturus/include/arcturus-engine/gpu.hpp
+index 3c340251..b36a9447 100644
+--- a/graphics/arcturus/include/arcturus-engine/gpu.hpp
++++ b/graphics/arcturus/include/arcturus-engine/gpu.hpp
+@@ -189,6 +189,8 @@ public:
+ 
+     void setPoolEnabled(bool on) { poolEnabled_ = on; }
+     bool poolEnabled() const { return poolEnabled_; }
++    // at most BYTES kept for the next to ask, none of them larger than ENTRY
++    void setPoolLimits(uint64_t bytes, uint64_t entry) { maxPoolBytes_ = bytes, maxPoolEntry_ = entry; }
+ 
+     // a buffer of SIZE bytes (rounded up to a page), its GPU address and its mapping; nullptr with *error set
+     std::unique_ptr<Bo> newBo(uint64_t size, uint32_t flags, int* error, bool zero = true, bool* reused = nullptr);
+@@ -248,6 +250,7 @@ private:
+     std::vector<PooledBo> pool_;
+     uint64_t poolBytes_ = 0;
+     bool poolEnabled_ = false;
++    uint64_t maxPoolBytes_ = 128ull << 20, maxPoolEntry_ = 16ull << 20;
+     bool closing_ = false;
+     void release(Bo& bo);
+     std::unique_ptr<Transport> t_;
+diff --git a/graphics/arcturus/include/arcturus-engine/texture.hpp b/graphics/arcturus/include/arcturus-engine/texture.hpp
+index 51434bbe..19096cd8 100644
+--- a/graphics/arcturus/include/arcturus-engine/texture.hpp
++++ b/graphics/arcturus/include/arcturus-engine/texture.hpp
+@@ -238,6 +238,8 @@ struct TextureDesc {
+     // drawn, cleared, loaded and stored by the tiles, copied and resolved into and out of, sampled and fetched -- all
+     // through its flag buffer -- and has no rows at all (replace and read refuse it)
+     bool compressed = false;
++    // its contents undefined until something draws into it (MTLStorageModeMemoryless): used memory is not zeroed for it
++    bool undefined = false;
+ };
+ 
+ class Texture {
+diff --git a/graphics/arcturus/runtime/ArcturusEngineCA.m b/graphics/arcturus/runtime/ArcturusEngineCA.m
+index b425024c..a35aea49 100644
+--- a/graphics/arcturus/runtime/ArcturusEngineCA.m
++++ b/graphics/arcturus/runtime/ArcturusEngineCA.m
+@@ -2132,6 +2132,10 @@ HM_REFUSES_OUT_LOUD
+ 	BOOL _owesSlot;                          /* holds one of the queue's maxCommandBufferCount slots */
+ 	double _committedAt;                     /* host seconds, for the GPU times Metal reports */
+ 	double _createdAt;                       /* ...and when it was made: metal_fps's encoding time */
++	uint64_t _encodeCpu;                     /* touch_lat: the making thread's processor time (ns), at -commit what encoding took of it */
++	pthread_t _encodeThread;                 /* ...and that thread: committed from another, it is not known (0) */
++	size_t _encodeCore, _commitCore;         /* ...and the cores it was on at the two */
++	int _encodePri;                          /* ...and its scheduling priority at -commit */
+ 	NSUInteger _protectionOptions;
+ 	NSMutableArray *_signals, *_waits;       /* { ArcturusEvent, value }: applied at completion / met before the GPU sees it */
+ 	dispatch_semaphore_t _sent;              /* a held commit: signalled once it has reached the GPU */
+@@ -3131,6 +3135,23 @@ hm_boot_arg_set(const char *what)
+ 	return hm_boot_arg_value(what, NULL, 0);
+ }
+ 
++/*
++ * Boot-arg metal_files=1: the switches of a test that are files in /private/var/tmp (hakios-gmem-off, hakios-sched-old,
++ * arcturus-engine-statics, -statics-exclude, -canary, -depth) are looked for while the system runs, every so many command
++ * buffers. Not without it: the lookups all came in one frame, and one that had to wait for the file system held the
++ * window server's frame for up to 45 ms (Surface Duo, 27.12).
++ */
++static BOOL
++hm_test_files(void)
++{
++	static int on = -1;
++
++	if (on < 0) {
++		on = hm_boot_arg_set("metal_files=1");
++	}
++	return on != 0;
++}
++
+ /*
+  * CAMetalLayer drawable deadlock recovery ("unstick"): apps/games using a 3-drawable pool can block inside
+  * -nextDrawable when CAImageQueueCollect_ retains superseded images until the layer flushes. When -nextDrawable
+@@ -3416,6 +3437,9 @@ hm_shared_cache_parent(const char *dir)
+ 		[self release];
+ 		return nil;
+ 	}
++	/* (the window server's layers over the whole screen, 10 and 20 MB on the iPhone Duo's, come and go with every
++	 * window: from the kernel each took milliseconds of a frame, so its pool keeps those too) */
++	if (hm_window_server()) arcturus_engine_pool_limits(_gpu, 256u << 20, 32u << 20);
+ 	/* Without this the device inherits _MTLDevice's own name, "Apple GPU": true of the code, false of the hardware.
+ 	 * The chip id is asked of the kernel (arcturus-engine reads it off the GPU's parameters), not written down. */
+ 	_name = [[NSString alloc] initWithFormat:@"Adreno 642L (Arcturus Engine 2.0, chip %#llx)", (unsigned long long)arcturus_engine_gpu_id(_gpu)];
+@@ -3802,7 +3826,19 @@ hm_print_callers(const char *what)
+ 	ArcturusBuffer *buffer = [[ArcturusBuffer alloc] initWithHakiosDevice:self length:length zero:NO];
+ 
+ 	if (buffer != nil && bytes != NULL && [buffer contents] != NULL) {
+-		memcpy([buffer contents], bytes, length);
++		uint8_t *to = [buffer contents];
++		const uint8_t *from = bytes;
++
++		if (length < (1u << 20)) {
++			memcpy(to, from, length);
++		} else {
++			/* (a decoded picture for the window server: by four threads, as Texture::replace does) */
++			const size_t part = (length / 4 + 4095) & ~(size_t)4095;
++
++			dispatch_apply(4, DISPATCH_APPLY_AUTO, ^(size_t i) {
++				if (i * part < length) memcpy(to + i * part, from + i * part, MIN(part, length - i * part));
++			});
++		}
+ 	}
+ 	return buffer;
+ }
+@@ -4987,6 +5023,7 @@ hm_compress(MTLTextureDescriptor *descriptor, MTLTextureUsage usage)
+  */
+ #define HM_MEMORYLESS_KEEP      (96u << 20)
+ #define HM_MEMORYLESS_SLOTS     32
++#define HM_MEMORYLESS_POOLED    (hm_window_server() ? 28u << 20 : 14u << 20)    /* the pool's largest entry, less its rounding */
+ 
+ struct hm_memoryless {
+ 	arcturus_engine_texture *texture;  /* NULL: an empty slot */
+@@ -5050,6 +5087,12 @@ hm_memoryless_give(arcturus_engine_texture *t, unsigned type, unsigned format, u
+ 	arcturus_engine_texture *out[HM_MEMORYLESS_SLOTS];
+ 	unsigned outs = 0;
+ 
++	/* (what the core's pool of buffers takes back goes there: it gives it to a texture of a slightly other size too, as
++	 * each frame of a layer that grows asks for) */
++	if (bytes <= HM_MEMORYLESS_POOLED) {
++		arcturus_engine_texture_free(t);
++		return;
++	}
+ 	pthread_mutex_lock(&hm_memoryless_lock);
+ 	while (bytes != 0 && bytes <= HM_MEMORYLESS_KEEP) {
+ 		struct hm_memoryless *free_slot = NULL, *oldest = NULL;
+@@ -5209,6 +5252,9 @@ hm_memoryless_give(arcturus_engine_texture *t, unsigned type, unsigned format, u
+ 	/* (a memoryless texture of one 1D or 2D slice: its memory from hm_memoryless_take, and back there at its dealloc) */
+ 	const BOOL memoryless = [descriptor storageMode] == MTLStorageModeMemoryless && !hm_compress(descriptor, usage) &&
+ 				([descriptor textureType] == MTLTextureType2D || [descriptor textureType] == MTLTextureType1D);
++	/* (a private render target starts undefined too, as on Apple's GPUs: used memory is not zeroed for it, 10 MB of a
++	 * whole screen's layer) */
++	const BOOL undefined = memoryless || ([descriptor storageMode] == MTLStorageModePrivate && (usage & MTLTextureUsageRenderTarget) != 0);
+ 	/* (metal_ubwc_rt=1 with metal_fps: a large render target left linear says what of it hm_compress turned down, the first 12) */
+ 	static unsigned linearSaid;
+ 	if (hm_compress_rt_ok() && hm_fps_on() && linearSaid < 12 && ([descriptor usage] & MTLTextureUsageRenderTarget) != 0 &&
+@@ -5244,7 +5290,7 @@ hm_memoryless_give(arcturus_engine_texture *t, unsigned type, unsigned format, u
+ 						      (unsigned)[descriptor depth], (unsigned)usage);
+ 	} else if (hm_compress(descriptor, usage)) {
+ 		texture = arcturus_engine_texture_new_compressed(_gpu, (unsigned)[descriptor pixelFormat], (unsigned)[descriptor width],
+-							      (unsigned)[descriptor height], (unsigned)usage);
++							      (unsigned)[descriptor height], (unsigned)usage, undefined);
+ 		if (hm_timeline_on()) {
+ 			hm_print("timeline: a compressed texture of %lux%lu, format %lu, usage %#lx: %s\n", (unsigned long)[descriptor width],
+ 				 (unsigned long)[descriptor height], (unsigned long)[descriptor pixelFormat], (unsigned long)usage,
+@@ -5271,9 +5317,8 @@ hm_memoryless_give(arcturus_engine_texture *t, unsigned type, unsigned format, u
+ 			texture = hm_memoryless_take(shape[0], shape[1], shape[2], shape[3], shape[4], usage);
+ 		}
+ 		if (texture == NULL) {
+-			texture = arcturus_engine_texture_new_levels(_gpu, (unsigned)[descriptor textureType], (unsigned)[descriptor pixelFormat],
+-								  (unsigned)[descriptor width], (unsigned)[descriptor height],
+-								  (unsigned)[descriptor mipmapLevelCount], (unsigned)usage);
++			texture = (undefined ? arcturus_engine_texture_new_memoryless : arcturus_engine_texture_new_levels)(
++				_gpu, shape[0], shape[1], shape[2], shape[3], shape[4], (unsigned)usage);
+ 		}
+ 	}
+ 	if (texture == NULL) {
+@@ -5424,7 +5469,7 @@ hm_memoryless_give(arcturus_engine_texture *t, unsigned type, unsigned format, u
+ 		arcturus_engine_texture *copy = NULL;
+ 		if (hm_compress_ok() && [descriptor width] * [descriptor height] >= 65536) {
+ 			copy = arcturus_engine_texture_new_compressed(_gpu, 70, (unsigned)[descriptor width], (unsigned)[descriptor height],
+-								   (unsigned)MTLTextureUsageShaderRead);
++								   (unsigned)MTLTextureUsageShaderRead, 0);
+ 		}
+ 		if (copy == NULL) {
+ 			copy = arcturus_engine_texture_new_levels(_gpu, 2, 70, (unsigned)[descriptor width], (unsigned)[descriptor height], 1,
+@@ -6949,7 +6994,7 @@ hm_statics_exclude(void)
+ 	static uint32_t polls;
+ 	static int v = 0;
+ 
+-	if ((__atomic_fetch_add(&polls, 1, __ATOMIC_RELAXED) & 127u) == 0) {
++	if (hm_test_files() && (__atomic_fetch_add(&polls, 1, __ATOMIC_RELAXED) & 127u) == 0) {
+ 		FILE *f = fopen("/private/var/tmp/arcturus-engine-statics-exclude", "r");
+ 		int n = 0;
+ 		if (f != NULL) {
+@@ -6969,7 +7014,7 @@ hm_statics_on(void)
+ 	static uint32_t polls;
+ 	static BOOL file;
+ 
+-	if ((__atomic_fetch_add(&polls, 1, __ATOMIC_RELAXED) & 127u) == 0) {
++	if (hm_test_files() && (__atomic_fetch_add(&polls, 1, __ATOMIC_RELAXED) & 127u) == 0) {
+ 		__atomic_store_n(&file, access("/private/var/tmp/arcturus-engine-statics", F_OK) == 0, __ATOMIC_RELAXED);
+ 	}
+ 	return __atomic_load_n(&file, __ATOMIC_RELAXED);
+@@ -6989,7 +7034,7 @@ hm_canary_on(void)
+ 		boot = sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 && strstr(args, "metal_canary=1") != NULL;
+ 	}
+ 	if (boot) return YES;
+-	if ((__atomic_fetch_add(&polls, 1, __ATOMIC_RELAXED) & 2047u) == 0) {
++	if (hm_test_files() && (__atomic_fetch_add(&polls, 1, __ATOMIC_RELAXED) & 2047u) == 0) {
+ 		__atomic_store_n(&file, access("/private/var/tmp/arcturus-engine-canary", F_OK) == 0, __ATOMIC_RELAXED);
+ 	}
+ 	return __atomic_load_n(&file, __ATOMIC_RELAXED);
+@@ -7028,7 +7073,7 @@ hm_depth_limit(void)
+ 	static uint32_t polls;
+ 	static unsigned k;
+ 
+-	if ((__atomic_fetch_add(&polls, 1, __ATOMIC_RELAXED) & 127u) == 0) {
++	if (hm_test_files() && (__atomic_fetch_add(&polls, 1, __ATOMIC_RELAXED) & 127u) == 0) {
+ 		FILE *f = fopen("/private/var/tmp/arcturus-engine-depth", "r");
+ 		unsigned v = 0;
+ 		if (f != NULL) {
+@@ -7054,7 +7099,7 @@ hm_sched_old(void)
+ 	static uint32_t polls;
+ 	static BOOL file;
+ 
+-	if ((__atomic_fetch_add(&polls, 1, __ATOMIC_RELAXED) & 127u) == 0) {
++	if (hm_test_files() && (__atomic_fetch_add(&polls, 1, __ATOMIC_RELAXED) & 127u) == 0) {
+ 		__atomic_store_n(&file, access("/private/var/tmp/hakios-sched-old", F_OK) == 0, __ATOMIC_RELAXED);
+ 	}
+ 	return __atomic_load_n(&file, __ATOMIC_RELAXED);
+@@ -7341,6 +7386,11 @@ hm_touch_lat_on(void)
+ 	if (hm_fps_on() || hm_timeline_on() || hm_touch_lat_on()) {
+ 		_createdAt = hm_now();
+ 	}
++	if (hm_touch_lat_on()) {
++		_encodeCpu = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID);
++		_encodeThread = pthread_self();
++		(void)pthread_cpu_number_np(&_encodeCore);
++	}
+ 	if (_cb != NULL) {
+ 		arcturus_engine_cb_skip_refused(_cb, !hm_strict());
+ 		arcturus_engine_cb_set_profile(_cb, hm_fps_on());
+@@ -8092,7 +8142,7 @@ hm_gmem_off(void)
+ 	{
+ 		static uint32_t polls;
+ 		static int fromFile = -1;
+-		if ((__atomic_fetch_add(&polls, 1, __ATOMIC_RELAXED) & 127u) == 0) {
++		if (hm_test_files() && (__atomic_fetch_add(&polls, 1, __ATOMIC_RELAXED) & 127u) == 0) {
+ 			FILE *f = fopen("/private/var/tmp/hakios-gmem-off", "r");
+ 			int v = -1;
+ 			if (f != NULL) {
+@@ -8893,8 +8943,10 @@ hm_completed(arcturus_engine_cb *cb, void *context)
+ 		hm_timeline([self hakiosCreatedAt], [self GPUStartTime], now, (double)arcturus_engine_cb_gpu_nanoseconds(cb) / 1e9);
+ 	}
+ 	if (hm_touch_lat_on()) {
+-		fprintf(stderr, "tl: M made %.0f committed %.0f done %.0f gpu %.0f\n", [self hakiosCreatedAt] * 1e6,
+-			[self GPUStartTime] * 1e6, now * 1e6, (double)arcturus_engine_cb_gpu_nanoseconds(cb) / 1e3);
++		/* (cpu: the processor time of the thread between the first two; far less than them, it waited or was kept off a core) */
++		fprintf(stderr, "tl: M made %.0f committed %.0f done %.0f gpu %.0f cpu %.0f cores %zu %zu pri %d\n", [self hakiosCreatedAt] * 1e6,
++			[self GPUStartTime] * 1e6, now * 1e6, (double)arcturus_engine_cb_gpu_nanoseconds(cb) / 1e3, (double)self->_encodeCpu / 1e3,
++			self->_encodeCore, self->_commitCore, self->_encodePri);
+ 	}
+ 	if (hm_fps_on()) {
+ 		hm_fps_note(NO, (double)arcturus_engine_cb_gpu_nanoseconds(cb) / 1e9, now - [self GPUStartTime], cb);
+@@ -8927,6 +8979,15 @@ hm_completed(arcturus_engine_cb *cb, void *context)
+ 	}
+ 	const BOOL trackCommitTime = hm_fps_on() || hm_timeline_on() || hm_touch_lat_on() || hm_canary_on();
+ 	_committedAt = trackCommitTime ? hm_now() : 0.0;
++	if (hm_touch_lat_on()) {
++		_encodeCpu = pthread_equal(_encodeThread, pthread_self()) ? clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) - _encodeCpu : 0;
++		(void)pthread_cpu_number_np(&_commitCore);
++		thread_extended_info_data_t thread;
++		mach_msg_type_number_t count = THREAD_EXTENDED_INFO_COUNT;
++		if (thread_info(pthread_mach_thread_np(pthread_self()), THREAD_EXTENDED_INFO, (thread_info_t)&thread, &count) == KERN_SUCCESS) {
++			_encodePri = thread.pth_curpri;
++		}
++	}
+ 	if (hm_canary_on()) {
+ 		/* (metal_canary: registers a draw's other words wrote that its static group holds -- appendGrouped's invariant, 0) */
+ 		/* (and kGmemVerifyStatics, on with the canary: draws whose static group held other words than their own) */
+@@ -10692,8 +10753,8 @@ hm_prewarm_scan_dir(const char *dir, const char *prefix, size_t prefixLen, NSMut
+ 	closedir(d);
+ }
+ 
+-/* Preload all current-generation fold masks into hm_folds and stream .stage binaries into the OS page
+- * cache while publishing real progress to /private/var/tmp/arcturus_warmup.status for SpringBoard's HUD. */
++/* Preload all current-generation fold masks into hm_folds and the .stage binaries into the compiler's memory
++ * (arcturus_engine_cache_preload) while publishing real progress to /private/var/tmp/arcturus_warmup.status for SpringBoard's HUD. */
+ static void
+ hm_prewarm_start(void)
+ {
+@@ -10742,7 +10803,8 @@ hm_prewarm_start(void)
+ 	}
+ 	hm_warmup_write_status(0, total, 1, 0, "init");
+ 	uint8_t scratch[16384];
+-	uint32_t done = 0, folds = 0;
++	uint32_t done = 0, folds = 0, held = 0;
++	const char *own = getenv("ARCTURUS_ENGINE_CACHE");
+ 	for (NSString *full in paths) {
+ 		const char *cpath = [full UTF8String];
+ 		const char *base = strrchr(cpath, '/');
+@@ -10775,10 +10837,16 @@ hm_prewarm_start(void)
+ 				if (len > 16) len = 16;
+ 				snprintf(stageLabel, sizeof(stageLabel), "ir3_%.*s", (int)len, dash + 1);
+ 			}
+-			int fd = open(cpath, O_RDONLY);
+-			if (fd >= 0) {
+-				while (read(fd, scratch, sizeof(scratch)) > 0) {}
+-				close(fd);
++			/* (a stage: held in memory, ready to use; a kernel, or a stage past the limit: its file read ahead) */
++			const BOOL trusted = own == NULL || strncmp(cpath, own, strlen(own)) != 0;
++			if (dot != NULL && strcmp(dot, ".stage") == 0 && arcturus_engine_cache_preload(cpath, trusted)) {
++				held++;
++			} else {
++				int fd = open(cpath, O_RDONLY);
++				if (fd >= 0) {
++					while (read(fd, scratch, sizeof(scratch)) > 0) {}
++					close(fd);
++				}
+ 			}
+ 		}
+ 		done++;
+@@ -10786,7 +10854,7 @@ hm_prewarm_start(void)
+ 			hm_warmup_write_status(done, total, done < total ? 1 : 0, folds, stageLabel);
+ 		}
+ 	}
+-	hm_print("cache warmup: preloaded %u stages (%u folds) into memory\n", total, folds);
++	hm_print("cache warmup: preloaded %u stages (%u folds, %u ready to use) into memory\n", total, folds, held);
+ 	[paths release];
+ }
+ 
+diff --git a/graphics/arcturus/src/c_api.cpp b/graphics/arcturus/src/c_api.cpp
+index 9a133a50..43a6234f 100644
+--- a/graphics/arcturus/src/c_api.cpp
++++ b/graphics/arcturus/src/c_api.cpp
+@@ -672,8 +672,10 @@ int arcturus_engine_texture_read_3d(arcturus_engine_texture* t, unsigned level,
+     return 0;
+ }
+ 
+-arcturus_engine_texture* arcturus_engine_texture_new_levels(arcturus_engine_device* d, unsigned type, unsigned pixelFormat, unsigned width, unsigned height,
+-                                                      unsigned levels, unsigned usage) {
++void arcturus_engine_pool_limits(arcturus_engine_device* d, uint64_t bytes, uint64_t entry) { d->gpu->setPoolLimits(bytes, entry); }
++
++static arcturus_engine_texture* newLevels(arcturus_engine_device* d, unsigned type, unsigned pixelFormat, unsigned width, unsigned height, unsigned levels,
++                                          unsigned usage, bool undefined) {
+     TextureDesc desc;
+     desc.mipLevels = levels;
+     desc.type = TextureType(type);           // Metal's own numbers, as the header says: an unknown one is refused by name
+@@ -681,6 +683,7 @@ arcturus_engine_texture* arcturus_engine_texture_new_levels(arcturus_engine_devi
+     desc.width = width;
+     desc.height = height;
+     desc.usage = usage;
++    desc.undefined = undefined;
+     std::string why;
+     std::shared_ptr<Texture> t = Texture::make(*d->gpu, desc, &why);
+     if (t == nullptr) {
+@@ -692,18 +695,29 @@ arcturus_engine_texture* arcturus_engine_texture_new_levels(arcturus_engine_devi
+     return r;
+ }
+ 
++arcturus_engine_texture* arcturus_engine_texture_new_levels(arcturus_engine_device* d, unsigned type, unsigned pixelFormat, unsigned width, unsigned height,
++                                                      unsigned levels, unsigned usage) {
++    return newLevels(d, type, pixelFormat, width, height, levels, usage, false);
++}
++arcturus_engine_texture* arcturus_engine_texture_new_memoryless(arcturus_engine_device* d, unsigned type, unsigned pixelFormat, unsigned width,
++                                                          unsigned height, unsigned levels, unsigned usage) {
++    return newLevels(d, type, pixelFormat, width, height, levels, usage, true);
++}
++
+ unsigned arcturus_engine_texture_origin(arcturus_engine_texture* t) {
+     const Texture& x = *t->texture;
+     return x.compressed() ? 3 : x.overBufferRows() ? 2 : x.surface() != 0 ? 1 : 0;
+ }
+ 
+-arcturus_engine_texture* arcturus_engine_texture_new_compressed(arcturus_engine_device* d, unsigned pixelFormat, unsigned width, unsigned height, unsigned usage) {
++arcturus_engine_texture* arcturus_engine_texture_new_compressed(arcturus_engine_device* d, unsigned pixelFormat, unsigned width, unsigned height, unsigned usage,
++                                                          int undefined) {
+     TextureDesc desc;
+     desc.format = PixelFormat(pixelFormat);
+     desc.width = width;
+     desc.height = height;
+     desc.usage = usage;
+     desc.compressed = true;
++    desc.undefined = undefined != 0;
+     std::string why;
+     std::shared_ptr<Texture> t = Texture::make(*d->gpu, desc, &why);
+     if (t == nullptr) {
+@@ -1525,6 +1539,7 @@ arcturus_engine_program* arcturus_engine_program_specialize_cached(arcturus_engi
+ const char* arcturus_engine_compiler_build(void) { return compilerBuild(); }
+ unsigned arcturus_engine_cache_prune(void) { return stageCachePrune(); }
+ unsigned arcturus_engine_cache_generation(void) { return stageCacheGen(); }
++int arcturus_engine_cache_preload(const char* path, int trusted) { return stageCachePreload(path, trusted != 0) ? 1 : 0; }
+ 
+ unsigned arcturus_engine_program_stage_words(arcturus_engine_program* p, unsigned stage) {
+     if (p == nullptr || stage > 1) return 0;
+diff --git a/graphics/arcturus/src/command.cpp b/graphics/arcturus/src/command.cpp
+index 779b140f..222ff685 100644
+--- a/graphics/arcturus/src/command.cpp
++++ b/graphics/arcturus/src/command.cpp
+@@ -144,25 +144,24 @@ bool CommandBuffer::groupPiece(uint64_t bytes, Piece* out, std::string* why) {
+ }
+ 
+ uint64_t CommandBuffer::programAddress(const Kernel& k, std::string* why) {
+-    const uint32_t n = std::max<uint32_t>(k.numWords, 1);
+     auto same = [&](const Uploaded& u) {
+-        if (u.words.size() != k.numWords) return false;
++        const std::vector<uint32_t>& words = *u.words;
++        if (words.size() != k.numWords) return false;
+         for (uint32_t i = 0; i < k.numWords; i += 64) {
+-            if (u.words[i] != k.words[i]) return false;
++            if (words[i] != k.words[i]) return false;
+         }
+-        return k.numWords == 0 || u.words.back() == k.words[k.numWords - 1];
++        return k.numWords == 0 || words.back() == k.words[k.numWords - 1];
+     };
+     const auto [first, last] = uploaded_.equal_range(k.words);
+     for (auto it = first; it != last; ++it) {
+         if (same(it->second)) return it->second.gpuAddress;
+     }
+-    (void)n;
+-    std::shared_ptr<Buffer> b = queue_.programBuffer(k, why);
+-    if (b == nullptr) return 0;
+-    use(*b, false);
+-    keep(b);
+-    uploaded_.emplace(k.words, Uploaded{std::vector<uint32_t>(k.words, k.words + k.numWords), b->gpuAddress()});
+-    return b->gpuAddress();
++    CommandQueue::Resident r;
++    if (!queue_.residentProgram(k, &r, why)) return 0;
++    use(*r.buffer, false);
++    keep(r.buffer);
++    uploaded_.emplace(k.words, Uploaded{r.words, r.gpuAddress});
++    return r.gpuAddress;
+ }
+ 
+ namespace {
+@@ -212,13 +211,21 @@ void CommandQueue::giveSlabs(std::vector<std::shared_ptr<Buffer>>* slabs) {
+     slabs->clear();
+ }
+ 
+-std::shared_ptr<Buffer> CommandQueue::programBuffer(const Kernel& k, std::string* why) {
++namespace {
++constexpr uint64_t kProgramSlabBytes = 1024 * 1024;
++constexpr uint64_t kProgramAlign = 128;   // turnip's for its shaders' slab (tu_shader.cc, tu_suballoc_bo_alloc); SP_xS_OBJ_START asks 32
++}  // namespace
++
++bool CommandQueue::residentProgram(const Kernel& k, Resident* out, std::string* why) {
+     std::lock_guard<std::mutex> g(lock_);
+     const auto [first, last] = resident_.equal_range(k.words);
+     for (auto it = first; it != last;) {
+         const Resident& r = it->second;
+-        if (r.words.size() == k.numWords && std::memcmp(r.words.data(), k.words, 4ull * k.numWords) == 0) return r.buffer;
+-        residentBytes_ -= 4ull * r.words.size();
++        if (r.words->size() == k.numWords && std::memcmp(r.words->data(), k.words, 4ull * k.numWords) == 0) {
++            *out = r;
++            return true;
++        }
++        residentBytes_ -= 4ull * r.words->size();
+         it = resident_.erase(it);   // (the pointer's words have changed: a freed program's)
+     }
+     // (past 64 MB of programs, the ones kept are let go: a command buffer in flight keeps its own)
+@@ -226,12 +233,30 @@ std::shared_ptr<Buffer> CommandQueue::programBuffer(const Kernel& k, std::string
+         resident_.clear();
+         residentBytes_ = 0;
+     }
+-    std::shared_ptr<Buffer> b = newBuffer(gpu_, 4ull * std::max<uint32_t>(k.numWords, 1), why);
+-    if (b == nullptr || b->contents() == nullptr) return nullptr;
+-    memcpy(b->contents(), k.words, 4ull * k.numWords);
+-    resident_.emplace(k.words, Resident{std::vector<uint32_t>(k.words, k.words + k.numWords), b});
+-    residentBytes_ += 4ull * k.numWords;
+-    return b;
++    const uint64_t bytes = 4ull * k.numWords;
++    // (the program, then at least kProgramAlign of zeros -- nops -- to where the next may start: the GPU fetches ahead)
++    const uint64_t taken = (bytes + 2 * kProgramAlign - 1) & ~(kProgramAlign - 1);
++    std::shared_ptr<Buffer> b;
++    uint64_t at = 0;
++    if (taken > kProgramSlabBytes / 4) {
++        b = newBuffer(gpu_, taken, why, false);
++    } else {
++        if (programSlab_ == nullptr || kProgramSlabBytes - programSlabUsed_ < taken) {
++            programSlab_ = newBuffer(gpu_, kProgramSlabBytes, why, false);
++            programSlabUsed_ = 0;
++        }
++        b = programSlab_;
++        at = programSlabUsed_;
++    }
++    if (b == nullptr || b->contents() == nullptr) return false;
++    if (b == programSlab_) programSlabUsed_ += taken;
++    auto* to = static_cast<uint8_t*>(b->contents()) + at;
++    memcpy(to, k.words, bytes);
++    memset(to + bytes, 0, taken - bytes);
++    *out = Resident{std::make_shared<const std::vector<uint32_t>>(k.words, k.words + k.numWords), b, b->gpuAddress() + at};
++    resident_.emplace(k.words, *out);
++    residentBytes_ += bytes;
++    return true;
+ }
+ 
+ namespace {
+diff --git a/graphics/arcturus/src/compiler.cpp b/graphics/arcturus/src/compiler.cpp
+index 15d3b7b1..b39770e5 100644
+--- a/graphics/arcturus/src/compiler.cpp
++++ b/graphics/arcturus/src/compiler.cpp
+@@ -115,6 +115,8 @@ bool knownBufferControlBytes(const void*, size_t, const FunctionConstants&, uint
+ std::string stageCacheFileName(const void*, size_t, const FunctionConstants&, uint32_t, const KnownBuffer*, uint32_t) { return {}; }
+ 
+ unsigned stageCachePrune() { return 0; }   // (no compiler, no stages of its own: nothing to take away)
++bool stageCachePreload(const std::string&, bool) { return false; }
++uint64_t stageCachePreloaded() { return 0; }
+ 
+ #else
+ 
+@@ -1662,12 +1664,21 @@ std::string stageCacheName(const void* bitcode, size_t size, const FunctionConst
+     const char* seed = getenv("ARCTURUS_ENGINE_CACHE_SEED");
+     if ((dir == nullptr || dir[0] == 0) && (seed == nullptr || seed[0] == 0)) return {};
+     uint64_t h[2] = {0xcbf29ce484222325ull, 0x84222325cbf29ce4ull};
++    // (eight bytes at a time: a draw waits for this name, and CoreAnimation's uber shader is hundreds of KB)
++    auto word = [&](uint64_t v) {
++        h[0] = (h[0] ^ v) * 0x9e3779b97f4a7c15ull;
++        h[0] ^= h[0] >> 32;
++        h[1] = (h[1] ^ v) * 0xc2b2ae3d27d4eb4full;
++        h[1] ^= h[1] >> 29;
++    };
+     auto mix = [&](const void* p, size_t n) {
+-        for (size_t i = 0; i < n; i++) {
+-            const uint8_t b = static_cast<const uint8_t*>(p)[i];
+-            h[0] = (h[0] ^ b) * 0x100000001b3ull;
+-            h[1] = (h[1] ^ b) * 0x1000193ull + (h[1] >> 29);
++        const auto* at = static_cast<const uint8_t*>(p);
++        for (size_t i = 0; i < n; i += 8) {
++            uint64_t v = 0;
++            memcpy(&v, at + i, std::min<size_t>(8, n - i));
++            word(v);
+         }
++        word(n);
+     };
+     const uint32_t layout[3] = {uint32_t(sizeof(Stage)), uint32_t(sizeof(Kernel)), iboBase};
+     mix(kCacheBuild, strlen(kCacheBuild));
+@@ -1946,6 +1957,8 @@ struct StageMemCache {
+     std::mutex mu;
+     std::condition_variable cv;
+     std::unordered_map<std::string, StageMemEntry> mem;
++    std::unordered_map<std::string, StageMemEntry> kept;   // by the file's name alone: stageCachePreload's
++    uint64_t keptBytes = 0;
+     std::unordered_set<std::string> inFlight;
+ };
+ 
+@@ -2003,6 +2016,19 @@ std::unique_ptr<CompiledStage> compileStageCachedInto(const void* bitcode, size_
+                                                       const KnownBuffer* known, uint32_t fbSamples, std::string* hitPath) {
+     if (theCompiler() == nullptr) return nullptr;
+     const std::string name = stageCacheName(bitcode, size, constants, iboBase, known, fbSamples);
++    if (!name.empty()) {
++        StageMemCache& c = stageMemCache();
++        std::shared_ptr<const CompiledStage> held;
++        {
++            std::lock_guard<std::mutex> lk(c.mu);
++            auto it = c.kept.find(name);
++            if (it != c.kept.end()) {
++                held = it->second.stage;
++                if (hitPath != nullptr) *hitPath = it->second.path;
++            }
++        }
++        if (held != nullptr) return cloneStage(*held);
++    }
+     const std::string cached = stageCacheWritable(name);
+     if (!cached.empty()) {
+         if (std::unique_ptr<CompiledStage> s = lookupStageMem(cached)) {
+@@ -2037,6 +2063,35 @@ std::unique_ptr<CompiledStage> compileStageCachedInto(const void* bitcode, size_
+     return nullptr;
+ }
+ 
++bool stageCachePreload(const std::string& path, bool trusted) {
++    constexpr uint64_t kMaxKeptBytes = 64ull << 20;   // ponytail: a fixed limit, what does not fit is read from its file as before
++    const size_t slash = path.rfind('/');
++    if (slash == std::string::npos) return false;
++    const std::string name = path.substr(slash);      // (as stageCacheName says it, the slash with it)
++    StageMemCache& c = stageMemCache();
++    {
++        std::lock_guard<std::mutex> lk(c.mu);
++        if (c.kept.count(name) != 0) return true;
++        if (c.keptBytes >= kMaxKeptBytes) return false;
++    }
++    std::unique_ptr<CompiledStage> s = stageCacheLoad(path, trusted);
++    if (s == nullptr) return false;
++    const uint64_t bytes = sizeof(CompiledStage) + 4ull * (s->words.size() + s->immediates.size()) +
++                           sizeof(Resource) * s->resources.size() + s->listing.size();
++    std::lock_guard<std::mutex> lk(c.mu);
++    StageMemEntry e;
++    e.path = path;
++    e.stage = std::move(s);
++    if (c.kept.emplace(name, std::move(e)).second) c.keptBytes += bytes;
++    return true;
++}
++
++uint64_t stageCachePreloaded() {
++    StageMemCache& c = stageMemCache();
++    std::lock_guard<std::mutex> lk(c.mu);
++    return c.keptBytes;
++}
++
+ std::unique_ptr<CompiledStage> compileStageCached(const void* bitcode, size_t size, const FunctionConstants& constants, uint32_t iboBase,
+                                                  const KnownBuffer* known, uint32_t fbSamples) {
+     return compileStageCachedInto(bitcode, size, constants, iboBase, known, fbSamples, nullptr);
+diff --git a/graphics/arcturus/src/gpu.cpp b/graphics/arcturus/src/gpu.cpp
+index 0fdf323a..6cedb661 100644
+--- a/graphics/arcturus/src/gpu.cpp
++++ b/graphics/arcturus/src/gpu.cpp
+@@ -48,14 +48,21 @@ std::unique_ptr<Bo> Gpu::newBo(uint64_t size, uint32_t flags, int* error, bool z
+         *error = EINVAL;
+         return nullptr;
+     }
+-    const uint64_t want = (size + kPage - 1) & ~(kPage - 1);
++    uint64_t want = (size + kPage - 1) & ~(kPage - 1);
++    if (poolEnabled_ && want >= 65536 && want <= maxPoolEntry_) {
++        // One of eight steps between two powers of two, at most an eighth more than asked: a layer that grows a little
++        // each frame then asks for the size it let go the frame before, and the pool has it.
++        const uint64_t step = (1ull << (63 - __builtin_clzll(want))) / 8;
++        want = (want + step - 1) & ~(step - 1);
++    }
+     if (poolEnabled_) {
+         PooledBo found{};
+         bool hit = false;
+         {
+             std::lock_guard<std::mutex> g(poolLock_);
+             size_t bestIdx = pool_.size();
+-            const uint64_t maxAccept = want >= 65536 ? want + (want >> 2) : want;
++            // (a large one takes up to twice its size: from the kernel a whole screen's took 5 to 20 ms of a frame)
++            const uint64_t maxAccept = want >= (1u << 20) ? 2 * want : want >= 65536 ? want + (want >> 2) : want;
+             for (size_t i = pool_.size(); i > 0; --i) {
+                 const PooledBo& p = pool_[i - 1];
+                 if (p.flags != flags || p.size < want || p.size > maxAccept) continue;
+@@ -158,10 +165,8 @@ void Gpu::release(Bo& bo) {
+         allocated_ -= bo.size_;
+         bo.counted_ = false;
+     }
+-    constexpr uint64_t kMaxPoolBytes = 128ull << 20;
+-    constexpr uint64_t kMaxPoolEntry = 16ull << 20;
+     constexpr size_t kMaxPoolCount = 256;
+-    if (poolEnabled_ && bo.poolable_ && bo.size_ <= kMaxPoolEntry) {
++    if (poolEnabled_ && bo.poolable_ && bo.size_ <= maxPoolEntry_) {
+         std::vector<PooledBo> evict;
+         {
+             std::lock_guard<std::mutex> g(poolLock_);
+@@ -169,7 +174,7 @@ void Gpu::release(Bo& bo) {
+                 pool_.push_back(PooledBo{bo.handle_, bo.flags_, bo.size_, bo.iova_, bo.cpu_});
+                 poolBytes_ += bo.size_;
+                 bo.owned_ = false;
+-                while ((poolBytes_ > kMaxPoolBytes || pool_.size() > kMaxPoolCount) && !pool_.empty()) {
++                while ((poolBytes_ > maxPoolBytes_ || pool_.size() > kMaxPoolCount) && !pool_.empty()) {
+                     evict.push_back(pool_.front());
+                     poolBytes_ -= pool_.front().size;
+                     pool_.erase(pool_.begin());
+diff --git a/graphics/arcturus/src/texture.cpp b/graphics/arcturus/src/texture.cpp
+index 4fb6f473..3c401f22 100644
+--- a/graphics/arcturus/src/texture.cpp
++++ b/graphics/arcturus/src/texture.cpp
+@@ -1,5 +1,8 @@
+ #include "arcturus-engine/texture.hpp"
+ 
++#if defined(__APPLE__)
++#include <dispatch/dispatch.h>
++#endif
+ #include <algorithm>
+ #include <cmath>
+ #include <vector>
+@@ -515,7 +518,7 @@ std::shared_ptr<Texture> Texture::make(Gpu& gpu, const TextureDesc& desc, std::s
+             refuse(why, "no UBWC layout for a " + n(desc.width) + " x " + n(desc.height) + " texture on this chip");
+             return nullptr;
+         }
+-        std::shared_ptr<Buffer> buffer = newBuffer(gpu, l.size, why);
++        std::shared_ptr<Buffer> buffer = newBuffer(gpu, l.size, why, !desc.undefined);
+         if (buffer == nullptr) return nullptr;
+         // The flag buffer zeroed before the GPU first reads or writes the texture. Gallium's freedreno clears the flags
+         // of every UBWC resource it allocates before the first write (freedreno_resource.c:213-222, needs_ubwc_clear;
+@@ -547,7 +550,7 @@ std::shared_ptr<Texture> Texture::make(Gpu& gpu, const TextureDesc& desc, std::s
+         return nullptr;
+ #endif
+     }
+-    std::shared_ptr<Buffer> buffer = newBuffer(gpu, bytes, why);
++    std::shared_ptr<Buffer> buffer = newBuffer(gpu, bytes, why, !desc.undefined);
+     if (buffer == nullptr) {
+         return nullptr;
+     }
+@@ -757,9 +760,24 @@ bool Texture::replace(uint32_t level, uint32_t x, uint32_t y, uint32_t w, uint32
+     auto* dst = static_cast<uint8_t*>(contents()) + L.offset + uint64_t(y / info_->blockH) * L.pitch + uint64_t(x / info_->blockW) * info_->bytesPerPixel;
+     auto* src = static_cast<const uint8_t*>(bytes);
+     // one row at a time, in order: the mapping is write-combined, and a row is the longest run that is contiguous in both
+-    for (uint32_t r = 0; r < blocksDown(*info_, h); r++) {
+-        memcpy(dst + uint64_t(r) * L.pitch, src + uint64_t(r) * bytesPerRow, row);
++    const uint64_t pitch = L.pitch;
++    const uint32_t rows = blocksDown(*info_, h);
++    auto copy = [=](uint32_t from, uint32_t to) {
++        for (uint32_t r = from; r < to; r++) memcpy(dst + r * pitch, src + r * bytesPerRow, row);
++    };
++#if defined(__APPLE__)
++    // (a megabyte or more by four threads: an app's snapshot or a wallpaper took one of them two frames of the window
++    // server's time, half of it the first touch of the caller's pages)
++    if (row * rows >= (1u << 20) && rows >= 4) {
++        struct Job { decltype(copy)* run; uint32_t rows; } job{&copy, rows};
++        dispatch_apply_f(4, DISPATCH_APPLY_AUTO, &job, [](void* p, size_t i) {
++            const Job& j = *static_cast<Job*>(p);
++            (*j.run)(uint32_t(uint64_t(j.rows) * i / 4), uint32_t(uint64_t(j.rows) * (i + 1) / 4));
++        });
++        return true;
+     }
++#endif
++    copy(0, rows);
+     return true;
+ }
+ 
+diff --git a/graphics/arcturus/validation/command_test.cpp b/graphics/arcturus/validation/command_test.cpp
+index 577dc909..4d8fdec6 100644
+--- a/graphics/arcturus/validation/command_test.cpp
++++ b/graphics/arcturus/validation/command_test.cpp
+@@ -293,6 +293,72 @@ TEST(gpu_bo_pool_reuses_zeros_and_cleans_up) {
+     CHECK_EQ(fake->liveBuffers(), 0u);
+ }
+ 
++// A layer that grows or shrinks asks for a buffer of a slightly other size each frame. Sizes of 64 KB and more go up to
++// one of eight steps between two powers of two, so the next frame's is the last one's, and the kernel makes none.
++TEST(gpu_bo_pool_gives_a_growing_layer_the_buffer_it_let_go) {
++    struct Counting : Transport {
++        FakeGpu inner;
++        int* maps;
++        explicit Counting(int* m) : maps(m) {}
++        int call(uint32_t r, void* d, size_t s) override { return inner.call(r, d, s); }
++        void* map(uint32_t h, uint64_t s) override { ++*maps; return inner.map(h, s); }
++        void unmap(uint32_t h, void* a) override { inner.unmap(h, a); }
++        int64_t nowNs() override { return inner.nowNs(); }
++    };
++    int maps = 0;
++    Gpu gpu(std::make_unique<Counting>(&maps));
++    gpu.setPoolEnabled(true);
++    int error = 0;
++    for (uint32_t frame = 0; frame < 60; frame++) {
++        const uint64_t want = (900ull + 2 * frame) * 1024 * 4;   // 3.5 to 4 MB, 8 KB more each frame
++        auto bo = gpu.newBo(want, kBoWriteCombined, &error);
++        CHECK(bo != nullptr && bo->size() >= want && bo->size() <= want + want / 8);
++    }
++    CHECK(maps <= 2);
++    maps = 0;
++    { auto small = gpu.newBo(49152, kBoWriteCombined, &error); CHECK(small != nullptr && small->size() == 49152); }   // under 64 KB: as asked
++    CHECK_EQ(maps, 1);
++}
++
++// A layer of a megabyte or more takes a buffer of up to twice its size rather than wait for the kernel to make one (5 to
++// 20 ms for a whole screen's); a small one does not hold a large one.
++TEST(gpu_bo_pool_gives_a_large_layer_a_larger_buffer) {
++    auto f = std::make_unique<FakeGpu>();
++    FakeGpu* fake = f.get();
++    Gpu gpu(std::move(f));
++    gpu.setPoolEnabled(true);
++    int error = 0;
++    { auto bo = gpu.newBo(8ull << 20, kBoWriteCombined, &error); }
++    bool reused = false;
++    { auto bo = gpu.newBo(5ull << 20, kBoWriteCombined, &error, true, &reused); CHECK(reused); }
++    { auto bo = gpu.newBo(3ull << 20, kBoWriteCombined, &error, true, &reused); CHECK(!reused); }
++    CHECK_EQ(fake->liveBuffers(), 2u);
++}
++
++// The window server's layers over the whole screen are 10 and 20 MB each and come and go with every window: its pool
++// takes them too (setPoolLimits), another program's does not.
++TEST(gpu_bo_pool_takes_a_whole_screens_layer_where_its_limits_say) {
++    auto f = std::make_unique<FakeGpu>();
++    FakeGpu* fake = f.get();
++    Gpu gpu(std::move(f));
++    gpu.setPoolEnabled(true);
++    int error = 0;
++    const uint64_t screen = 20ull << 20;
++    { auto bo = gpu.newBo(screen, kBoWriteCombined, &error); }
++    CHECK_EQ(fake->liveBuffers(), 0u);
++    gpu.setPoolLimits(48ull << 20, 24ull << 20);
++    { auto bo = gpu.newBo(screen, kBoWriteCombined, &error); }
++    CHECK_EQ(fake->liveBuffers(), 1u);
++    bool reused = false;
++    { auto bo = gpu.newBo(screen, kBoWriteCombined, &error, false, &reused); }
++    CHECK(reused);
++    {
++        std::vector<std::unique_ptr<Bo>> many;
++        for (int i = 0; i < 4; i++) many.push_back(gpu.newBo(screen, kBoWriteCombined, &error));
++    }
++    CHECK_EQ(fake->liveBuffers(), 2u);   // (48 MB of them at most: the oldest let go)
++}
++
+ TEST(a_bad_stream_is_a_hang_the_kernel_resets_the_gpu_for) {
+     // a packet the real GPU hangs on, with the kernel's gpu_recover=1: the hung submission's own wait fails, FAULTS
+     // counts the reset, and the GPU takes work again
+diff --git a/graphics/arcturus/validation/compiler_test.cpp b/graphics/arcturus/validation/compiler_test.cpp
+index a5fb9ef9..6d8ce889 100644
+--- a/graphics/arcturus/validation/compiler_test.cpp
++++ b/graphics/arcturus/validation/compiler_test.cpp
+@@ -1619,6 +1619,64 @@ TEST(a_compiled_stage_comes_back_from_the_cache_and_from_a_seed) {
+     rmdir(base);
+ }
+ 
++// The cache's name for a stage is of every byte of its bitcode, at whatever place in a word, and of its length
++TEST(a_stages_cache_name_is_of_every_byte) {
++    if (!hasCompiler()) {
++        std::printf("       (no compiler in this build: no names)\n");
++        return;
++    }
++    setenv("ARCTURUS_ENGINE_CACHE_SEED", "/nonexistent", 1);
++    std::vector<uint8_t> bytes(203, 0);
++    std::vector<std::string> names{stageCacheFileName(bytes.data(), bytes.size(), {}, 0, nullptr), stageCacheFileName(bytes.data(), bytes.size() - 1, {}, 0, nullptr)};
++    for (size_t i = 0; i < bytes.size(); i++) {
++        for (uint8_t bit : {uint8_t(1), uint8_t(0x80)}) {
++            bytes[i] = bit;
++            names.push_back(stageCacheFileName(bytes.data(), bytes.size(), {}, 0, nullptr));
++        }
++        bytes[i] = 0;
++    }
++    std::sort(names.begin(), names.end());
++    CHECK(!names[0].empty() && std::adjacent_find(names.begin(), names.end()) == names.end());
++    unsetenv("ARCTURUS_ENGINE_CACHE_SEED");
++}
++
++// The window server's warm-up reads the stages there are into memory (stageCachePreload): what a draw may wait for then
++// touches no file, so it is found with its file gone too. A file that does not hold together, or that others may write,
++// is not taken.
++TEST(a_preloaded_stage_is_found_without_its_file) {
++    if (!hasCompiler()) {
++        std::printf("       (no compiler in this build: the cache did not run)\n");
++        return;
++    }
++    std::vector<uint8_t> bc = bitcodeOf("tri_flat_vs"), other = bitcodeOf("linked_fn");
++    CHECK(!bc.empty());
++    if (bc.empty()) return;
++    char base[] = "/tmp/arcturus-engine-cache-test-XXXXXX";
++    CHECK(mkdtemp(base) != nullptr);
++    setenv("ARCTURUS_ENGINE_CACHE", base, 1);
++    unsetenv("ARCTURUS_ENGINE_CACHE_SEED");
++    std::string why;
++    const FunctionConstants constants = {{77, 1}};   // (a name no other test files)
++    auto first = compileStage(bc.data(), bc.size(), &why, constants);
++    CHECK(first != nullptr);
++    const std::string path = std::string(base) + stageCacheFileName(bc.data(), bc.size(), constants, 0, nullptr);
++    CHECK(!stageCachePreload(std::string(base) + "/none.stage", false));
++    CHECK(chmod(path.c_str(), 0666) == 0);
++    CHECK(!stageCachePreload(path, false));
++    CHECK(chmod(path.c_str(), 0644) == 0);
++    const uint64_t before = stageCachePreloaded();
++    CHECK(stageCachePreload(path, false));
++    CHECK(stageCachePreloaded() > before);
++    const uint64_t once = stageCachePreloaded();
++    CHECK(stageCachePreload(path, false));             // (twice: held once)
++    CHECK_EQ(stageCachePreloaded(), once);
++    CHECK(remove(path.c_str()) == 0);
++    auto found = compileStageCached(bc.data(), bc.size(), constants);
++    CHECK(found != nullptr && first != nullptr && found->words == first->words && found->stage.k.words == found->words.data());
++    unsetenv("ARCTURUS_ENGINE_CACHE");
++    rmdir(base);
++}
++
+ TEST(a_cached_stage_that_does_not_hold_together_is_compiled_again) {
+     // The cache's files are read back as they lie: a count that its file cannot hold (four billion words) was a vector
+     // resized to it before anything was checked, and a Stage past compileStage's limits (1000 inputs, which the draw
+diff --git a/graphics/arcturus/validation/render_test.cpp b/graphics/arcturus/validation/render_test.cpp
+index 3921af80..bd61795a 100644
+--- a/graphics/arcturus/validation/render_test.cpp
++++ b/graphics/arcturus/validation/render_test.cpp
+@@ -14,6 +14,7 @@
+ #include <cstdio>
+ #include <cstring>
+ #include <map>
++#include <set>
+ #include <vector>
+ 
+ #include "arcturus-engine/a6xx.hpp"
+@@ -4593,7 +4594,7 @@ TEST(draws_take_their_tables_and_programs_from_a_few_buffers_and_upload_changed_
+     RenderPass pass;
+     pass.color0 = t.get();
+     // forty draws recorded: a buffer from the kernel for each table and program was 120 of them (now the tables' slab,
+-    // the passes' counter stamps, which CommandQueue::preferGmem reads, and the two programs' own buffers)
++    // the passes' counter stamps, which CommandQueue::preferGmem reads, and the programs' slab)
+     auto cb = r.queue->commandBuffer();
+     const uint32_t before = r.fake->liveBuffers();
+     for (int i = 0; i < 40; i++) CHECK(cb->draw(flatProgram(), pass, wholeDraw(), Bindings{}, Bindings{}));
+@@ -4609,7 +4610,7 @@ TEST(draws_take_their_tables_and_programs_from_a_few_buffers_and_upload_changed_
+         const uint32_t was = r.fake->liveBuffers();
+         for (int i = 0; i < 40; i++) CHECK(again->draw(flatProgram(), pass, wholeDraw(), Bindings{}, Bindings{}));
+         const uint32_t more = r.fake->liveBuffers() - was;
+-        CHECK(more + 2 <= asked);
++        CHECK(more + 1 <= asked);
+         again->commit();
+         again->waitUntilCompleted();
+         CHECK(again->status() == CommandBuffer::kCompleted);
+@@ -4649,6 +4650,46 @@ TEST(draws_take_their_tables_and_programs_from_a_few_buffers_and_upload_changed_
+     CHECK_EQ(r.fake->stats().faults, 0u);
+ }
+ 
++// An animation meets a dozen new programs in a frame (CoreAnimation's shaders specialised for what they draw): a buffer
++// from the kernel for each took most of that frame. They share a slab, each at an address of its own, as turnip's do.
++TEST(new_programs_share_a_buffer_each_at_its_own_aligned_address) {
++    Rig r;
++    auto t = target(r);
++    RenderPass pass;
++    pass.color0 = t.get();
++    const Program base = flatProgram();
++    std::vector<std::vector<uint32_t>> words;
++    for (uint32_t i = 0; i < 40; i++) {
++        words.emplace_back(base.vs.k.words, base.vs.k.words + base.vs.k.numWords);
++        words.back().back() ^= i + 1;   // (past the instructions the fake checks)
++    }
++    auto cb = r.queue->commandBuffer();
++    CHECK(cb->draw(base, pass, wholeDraw(), Bindings{}, Bindings{}));
++    const uint32_t before = r.fake->liveBuffers();
++    for (auto& w : words) {
++        Program p = base;
++        p.vs.k.words = w.data();
++        CHECK(cb->draw(p, pass, wholeDraw(), Bindings{}, Bindings{}));
++    }
++    CHECK(r.fake->liveBuffers() - before <= 2);   // (another table slab)
++    cb->commit();
++    cb->waitUntilCompleted();
++    CHECK(cb->status() == CommandBuffer::kCompleted);
++    CHECK_EQ(r.fake->stats().faults, 0u);
++    std::set<uint64_t> seen;
++    for (auto& w : words) {
++        Program p = base;
++        p.vs.k.words = w.data();
++        auto one = drawOnce(r, p, pass, wholeDraw());
++        CHECK(one->status() == CommandBuffer::kCompleted);
++        const uint64_t at = r.fake->stats().lastDraw.vsProgram;
++        CHECK_EQ(at % 128, 0ull);
++        CHECK(seen.insert(at).second);
++        const auto got = r.fake->memory(at, 4ull * w.size());
++        CHECK(got.size() == 4ull * w.size() && std::memcmp(got.data(), w.data(), got.size()) == 0);
++    }
++}
++
+ TEST(a_draw_binds_the_queues_null_texture_at_the_reserved_slot_over_anything_bound_there) {
+     using namespace a6xx;
+     Rig r;
+diff --git a/graphics/arcturus/validation/texture_test.cpp b/graphics/arcturus/validation/texture_test.cpp
+index 1431b394..066bd17e 100644
+--- a/graphics/arcturus/validation/texture_test.cpp
++++ b/graphics/arcturus/validation/texture_test.cpp
+@@ -267,6 +267,52 @@ TEST(texture_replace_of_a_sub_region_leaves_everything_else_alone) {
+     CHECK_EQ(mem[512 * 2 + 12], 0x10u);
+ }
+ 
++// A large region goes in by several threads, each its own rows: every row arrives, and nothing beside the region changes.
++TEST(texture_replace_of_a_large_region_writes_every_row_and_nothing_else) {
++    Gpu gpu(std::make_unique<FakeGpu>());
++    TextureDesc d;
++    d.width = 1400;
++    d.height = 1003;
++    std::string why;
++    auto t = Texture::make(gpu, d, &why);
++    CHECK(t != nullptr);
++    if (t == nullptr) return;
++    const uint32_t w = 1390, h = 999, stride = w * 4 + 36;
++    std::vector<uint8_t> src(uint64_t(stride) * h);
++    for (size_t i = 0; i < src.size(); i++) src[i] = uint8_t(1 + (i * 2654435761u >> 13) % 255);   // (never 0)
++    CHECK(t->replace(0, 6, 3, w, h, src.data(), stride, &why));
++    const auto* got = static_cast<const uint8_t*>(t->contents());
++    bool same = true, clear = true;
++    for (uint32_t y = 0; y < d.height; y++) {
++        const uint8_t* row = got + uint64_t(y) * t->level(0).pitch;
++        const bool in = y >= 3 && y < 3 + h;
++        if (in) same = same && std::memcmp(row + 24, src.data() + uint64_t(y - 3) * stride, w * 4) == 0;
++        for (uint64_t x = 0; x < t->level(0).pitch; x++) clear = clear && (row[x] == 0 || (in && x >= 24 && x < 24 + w * 4));
++    }
++    CHECK(same);
++    CHECK(clear);
++}
++
++// Metal leaves a memoryless texture's contents undefined: memory used before is given as it is, no zeros written. Any
++// other texture still starts as zeros.
++TEST(a_texture_of_undefined_contents_takes_used_memory_as_it_is) {
++    Gpu gpu(std::make_unique<FakeGpu>());
++    gpu.setPoolEnabled(true);
++    TextureDesc d;
++    d.width = 512;
++    d.height = 512;
++    std::string why;
++    auto dirty = [&] {
++        auto t = Texture::make(gpu, d, &why);
++        std::memset(t->contents(), 0xab, 4096);
++    };
++    dirty();
++    d.undefined = true;
++    CHECK_EQ(int(static_cast<const uint8_t*>(Texture::make(gpu, d, &why)->contents())[0]), 0xab);
++    d.undefined = false;
++    CHECK_EQ(int(static_cast<const uint8_t*>(Texture::make(gpu, d, &why)->contents())[0]), 0);
++}
++
+ TEST(texture_descriptors_are_the_worked_example_at_the_textures_address) {
+     // RGBA8Unorm 64 x 64: a6xx_test's worked example (0x0c006880, 0x00200040, 0x20008002, 4, base, DEPTH 1), the base
+     // being wherever the fake put the buffer

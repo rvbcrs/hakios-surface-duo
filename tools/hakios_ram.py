@@ -324,11 +324,15 @@ WIFI_BOARD = ROOT / '.cache/duo1-wifi/bdwlan.bin'
 SENSOR_FILES = ROOT / 'inputs/hakios/epsilon-sensors'
 SENSOR_STEPS = 10                               # (board/adsp.c: the last of the SLPI's)
 SENSOR_FIRMWARE = 'slpi.mdt\nslpi.b*\n'
+AUDIO_FIRMWARE = 'adsp.mdt\nadsp.b*\n'         # the audio DSP's image, in the same partition too
+# The Bluetooth controller's patches and configurations, from the phone's Bluetooth partition (the driver takes the pair
+# of the ROM it finds: the Duo's WCN3998 says ROM 0x1001, "01").
+BLUETOOTH_FIRMWARE = 'crbtfw*\ncrnv*\n'
 MODEM_FIRMWARE = 'modem.mdt\nmodem.b*\nmodemr.jsn\nmodemuw.jsn\nwlanmdsp.mbn\nbdwlan*\n'
 
 
 def boot_args(touch=True, trace_display=False, gpu=False, metal=False, flash=False, duo=None, fbscale=2, duo_system=False,
-              modem=0, wifi=False, keep_data=False, sensors=0):
+              modem=0, wifi=False, keep_data=False, sensors=0, bluetooth=0, audio=0):
     # The verbose console traps in gc_enable on the Duo (5400 byte stride).
     # Every core but the loader's (0): the loader lists them by distance from the boot core, 4: 4, 5, 3, 6, 2, 7, 1,
     # and cpumask=0x7f takes all seven. The A76s go first: the loader's device tree makes the board's small cores
@@ -356,10 +360,12 @@ def boot_args(touch=True, trace_display=False, gpu=False, metal=False, flash=Fal
     # /private/var, for a start without the host (tools/duet_stage.py --one-shot).
     # buttons=1: the side button and the volume keys; backlight=2 bl_backend=dark: the side button turns the panel black
     # (the display alone: the system sleeps only with syssleep=1, which is not given).
+    # arcturus_hud=0: without upstream's "Arcturus Shader Cache" sheet, which lay over the screen until its Start was
+    # touched (1.5 ms of every frame, its timer 60 times a second); the shaders are read into memory at once instead.
     args = (f'cpumask=0x7f bootcpu=7 armcpu-timer-ppi=19 {storage} gpu={int(gpu)} metal={int(metal)} wifi=0 bt=0 '
             'cpufreq=1 ddr=2 adsp=0 sound=0 cam=0 haptic=0 sensors=0 backlight=2 bl_backend=dark '
             f'touchscreen={int(touch)} buttons=1 battery=1 thermal=2 th_trip=780 th_clear=720 fb_ram=1 systrace=1 launchd_unsecure_cache=1 '
-            f'console_scale=2 loader_return_after=3600 epoch={int(time.time())}')
+            f'console_scale=2 arcturus_hud=0 loader_return_after=3600 epoch={int(time.time())}')
     if duo:
         # The screen iOS is told about, by default at 2 pixels a point (the Duo's own 3 is 5.7 million pixels a frame
         # unfolded); the presenter scales it to the framebuffer it is given. SpringBoard's own type-31/32 layouts want
@@ -402,6 +408,12 @@ def boot_args(touch=True, trace_display=False, gpu=False, metal=False, flash=Fal
     elif sensors:
         # ... or its first steps alone, said in the log, and the DSP shut down after them
         args += f' adsp_step={sensors}'
+    if audio:
+        # The audio DSP beside the sensor DSP (dsp_audio=1), and what iOS plays to the speaker (sound=4), as loud as iOS asks
+        args = args.replace(' sound=0 ', f' sound={audio} ') + ' dsp_audio=1' + (' sound_below=0' if audio == 4 else '')
+    if bluetooth:
+        # The Bluetooth controller (board feature "bluetooth-wcn3990"): -1 looks, 1 identifies it, 2 hands it to bluetoothd
+        args = args.replace(' bt=0 ', f' bt={bluetooth} ')
     if trace_display:
         return args + (' fb_hz=15 fb_threads=1 fb_diff=1 ustacks=SpringBoard'
                        ' ustacks_at=140 ustacks_ms=30000 ustacks_count=5')
@@ -434,6 +446,13 @@ def main():
                         help='the sensor DSP (SLPI): the phone folds and unfolds the display by itself. Its image comes from '
                              'the phone\'s modem partition, its configuration from tools/prepare_sensor_files.py. With '
                              f'STEP below {SENSOR_STEPS}: its first steps alone (adsp_step=STEP; 1 and 2 only look)')
+    parser.add_argument('--audio', type=int, nargs='?', const=4, default=0, choices=(1, 2, 3, 4), metavar='LEVEL',
+                        help='the speaker for iOS (sound=4), over the audio DSP, whose image comes from the phone\'s modem partition. '
+                             'LEVEL 3: a test tone 30 dB under the loudest; 2: the tone with the amplifier off; 1: the port alone '
+                             '(needs speaker-wcd9340 in the board file)')
+    parser.add_argument('--bluetooth', type=int, nargs='?', const=2, default=0, choices=(-1, 1, 2), metavar='LEVEL',
+                        help='the Bluetooth controller for iOS (bt=2). LEVEL 1: only identified; -1: only looked at. Its firmware '
+                             'comes from the phone\'s Bluetooth partition (needs bluetooth-wcn3990 in the board file)')
     parser.add_argument('--keep-data', action='store_true',
                         help='with --flash: keep /private/var between boots (var_store) in userdata past the system '
                              'image. WRITES TO THE PHONE\'S FLASH while iOS runs; needs storage { } in the checkout\'s '
@@ -486,7 +505,7 @@ def main():
     import boards
     socs, devices = boards.usable('epsilon')
     board = devices['epsilon']
-    if board['soc'] != 'sm8150' or not set(board['features']) <= {'touch-spi-hid', 'gpu-a660', 'cpufreq-epss', 'battery-bq27742', 'modem-sm8150', 'wifi-wcn3990', 'buttons-pmic', 'slpi-sm8150', 'ddr-rpmh'}:
+    if board['soc'] != 'sm8150' or not set(board['features']) <= {'touch-spi-hid', 'gpu-a660', 'cpufreq-epss', 'battery-bq27742', 'modem-sm8150', 'wifi-wcn3990', 'buttons-pmic', 'slpi-sm8150', 'ddr-rpmh', 'bluetooth-wcn3990', 'speaker-wcd9340'}:
         raise SystemExit('Expected the epsilon first-boot profile')
     kernel = KERNEL.read_bytes()
     own = kept_storage(board, options, kernel)
@@ -524,7 +543,7 @@ def main():
     if options.metal and not (options.gpu and ARCTURUS.exists()):
         raise SystemExit(f'--metal needs --gpu and {ARCTURUS} (graphics/arcturus CHIP=640, darwin/userland/arcturus.sh)')
     args = boot_args(touch, options.trace_display, options.gpu, options.metal, options.flash, options.duo, options.fbscale,
-                     options.duo_system, options.modem, options.wifi, options.keep_data, options.sensors)
+                     options.duo_system, options.modem, options.wifi, options.keep_data, options.sensors, options.bluetooth, options.audio)
     for extra in options.boot_arg:
         # (XNU takes a name's first value: one the rest already gives would not count)
         if f' {extra.split("=")[0]}=' in f' {args} ':
@@ -532,12 +551,17 @@ def main():
         args = args.rstrip() + ' ' + extra
     if options.modem and 'modem-sm8150' not in board['features']:
         raise SystemExit('--modem needs modem-sm8150 in the board file')
+    if options.audio and 'speaker-wcd9340' not in board['features']:
+        raise SystemExit('--audio needs speaker-wcd9340 in the board file')
     if options.sensors and ('slpi-sm8150' not in board['features'] or not (SENSOR_FILES / 'manifest').exists()):
         raise SystemExit(f'--sensors needs slpi-sm8150 in the board file, and {SENSOR_FILES} (tools/prepare_sensor_files.py)')
+    if options.bluetooth and 'bluetooth-wcn3990' not in board['features']:
+        raise SystemExit('--bluetooth needs bluetooth-wcn3990 in the board file')
     firmware = []
-    if options.modem or options.sensors:
+    if options.modem or options.sensors or options.bluetooth or options.audio:
         wanted = OUT / 'modem-firmware.txt'
-        wanted.write_text((MODEM_FIRMWARE if options.modem else '') + (SENSOR_FIRMWARE if options.sensors else ''))
+        wanted.write_text((MODEM_FIRMWARE if options.modem else '') + (SENSOR_FIRMWARE if options.sensors else '') +
+                          (BLUETOOTH_FIRMWARE if options.bluetooth else '') + (AUDIO_FIRMWARE if options.audio else ''))
         firmware = [f'firmware={wanted}']
     if options.wifi and (options.modem < 10 or 'wifi-wcn3990' not in board['features']):
         raise SystemExit('--wifi needs --modem 10 and wifi-wcn3990 in the board file')

@@ -90,6 +90,13 @@
 	smmu {
 		apps = <0x15000000>;
 		wifi-stream = <0x640 0x1>;
+		audio-stream = <0x1b21 0x0>;    // the audio DSP's own reads of memory (qcom,msm-audio-ion iommus)
+	};
+
+	// The audio DSP's SLIMbus, for the feature "speaker-wcd9340": slim@171c0000 of the phone's tree (qcom,slim-ngd).
+	slimbus {
+		registers = <0x171c0000>;       // reg "slimbus_physical"
+		dma = <0x17184000>;             // reg "slimbus_bam_physical"
 	};
 
 	// Temperature, for a board's thermal { }.

@@ -1,0 +1,197 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: rvbcrs <11782065+rvbcrs@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 19:06:19 +0100
+Subject: [PATCH 58/63] bt_host: other people's devices and pairing keys kept
+ out of the packet trace
+
+---
+ drivers/board/bt_hci.h  | 43 +++++++++++++++++++++++++++++++++++++++++
+ drivers/board/bt_host.c | 22 ++++++++++-----------
+ workbench/README.md     |  2 +-
+ workbench/bt_hci_test.c | 34 +++++++++++++++++++++++++++++++-
+ 4 files changed, 88 insertions(+), 13 deletions(-)
+
+diff --git a/drivers/board/bt_hci.h b/drivers/board/bt_hci.h
+index 792d52c4..b5a4de44 100644
+--- a/drivers/board/bt_hci.h
++++ b/drivers/board/bt_hci.h
+@@ -65,6 +65,49 @@ bt_h4_length(const uint8_t *b, unsigned have)
+ 	}
+ }
+ 
++/*
++ * How many of a packet's N bytes a log may have: logs are given to other people. 24, but of a packet with a key of a
++ * paired device, a pairing's code or out-of-band data only its header; of data (LE pairing sends its keys as data) the
++ * header and L2CAP's; of a vendor's command, whose contents are not known, its first eight.
++ */
++static inline unsigned
++bt_h4_shown(const uint8_t *b, unsigned n)
++{
++	unsigned op = 0, shown = 24;
++
++	if (n >= 3 && b[0] == BT_H4_COMMAND) {
++		op = b[1] | (unsigned)b[2] << 8;
++		switch (op) {
++		case 0x040b:            /* Link Key Request Reply */
++		case 0x040d:            /* PIN Code Request Reply */
++		case 0x042e:            /* User Passkey Request Reply */
++		case 0x0430:            /* Remote OOB Data Request Reply */
++		case 0x0445:            /* Remote OOB Extended Data Request Reply */
++		case 0x0c11:            /* Write Stored Link Key */
++		case 0x2017:            /* LE Encrypt */
++		case 0x2019:            /* LE Enable Encryption */
++		case 0x201a:            /* LE Long Term Key Request Reply */
++		case 0x2027:            /* LE Add Device To Resolving List */
++			shown = 4;
++			break;
++		default:
++			shown = op >> 10 == 0x3f ? 8 : 24;
++		}
++	} else if (n >= 7 && b[0] == BT_H4_EVENT && b[1] == 0x0e) {
++		op = b[4] | (unsigned)b[5] << 8;
++		/* Read Local OOB Data, Read Local OOB Extended Data, LE Encrypt: up to the status */
++		shown = op == 0x0c57 || op == 0x0c7d || op == 0x2017 ? 7 : 24;
++	} else if (n >= 4 && b[0] == BT_H4_EVENT) {
++		/* Return Link Keys, Link Key Notification, User Passkey Notification; LE Generate DHKey Complete */
++		shown = b[1] == 0x15 || b[1] == 0x18 || b[1] == 0x3b ? 3 : b[1] == 0x3e && b[3] == 0x09 ? 4 : 24;
++	} else if (n >= 3 && b[0] == BT_H4_ACL) {
++		shown = ((b[2] >> 4) & 3) == 1 ? 5 : 9;     /* (1: goes on where the packet before it ended, no header) */
++	} else if (n >= 1 && (b[0] == BT_H4_SCO || b[0] == BT_H4_ISO)) {
++		shown = b[0] == BT_H4_SCO ? 4 : 5;
++	}
++	return n < shown ? n : shown;
++}
++
+ /*
+  * What a host wrote, a run of bytes in a queue of ROOM: the length of the whole packet at its head; 0 while it is not
+  * all there yet; -1 when the run cannot be a host's packets (an event, which only a controller sends; a type there is
+diff --git a/drivers/board/bt_host.c b/drivers/board/bt_host.c
+index 5133a27a..07284977 100644
+--- a/drivers/board/bt_host.c
++++ b/drivers/board/bt_host.c
+@@ -51,16 +51,16 @@ HAKIOS_DEFINE_SAY(ml_get_interrupts_enabled())
+ 
+ static const struct board_bt_controller *controller;
+ static uint32_t quirks = BT_Q_DEFAULT;
+-static uint32_t trace;          /* bt_trace=N: the first N packets each way said in the log (their heads) */
++/* bt_trace=N: the first N packets each way said in the log (their heads). Advertising reports (LE Advertising Report,
++ * LE Extended Advertising Report) are left out: in a busy place they are most of what the controller says, and they are
++ * the addresses of other people's devices. */
++static uint32_t trace;
+ static uint32_t said;           /* (how many have been) */
+ 
+ /*
+  * sysctl kern.hakios.bt_trace=N: the next N packets said, from now -- what happens as a device is paired, without a
+- * boot's worth of packets before it. Advertising reports (LE Advertising Report, LE Extended Advertising Report) are
+- * left out of those: in a busy place they are most of what the controller says. Read: how many are still to be said.
++ * boot's worth of packets before it. Read: how many are still to be said.
+  */
+-static uint32_t trace_some;
+-
+ static int
+ trace_sysctl SYSCTL_HANDLER_ARGS
+ {
+@@ -69,7 +69,6 @@ trace_sysctl SYSCTL_HANDLER_ARGS
+ 	int error = sysctl_handle_int(oidp, &left, 0, req);
+ 
+ 	if (error == 0 && req->newptr != USER_ADDR_NULL) {
+-		trace_some = 1;
+ 		said = 0;
+ 		trace = left;
+ 	}
+@@ -79,24 +78,25 @@ SYSCTL_DECL(_kern_hakios);
+ SYSCTL_PROC(_kern_hakios, OID_AUTO, bt_trace, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, trace_sysctl, "I",
+     "Bluetooth: the next N packets between bluetoothd and the controller said in the log (advertising reports left out)");
+ 
+-/* a packet's head in the log, while bt_trace lasts: > to the controller, < from it, = answered here, ~ sent in its place */
++/* a packet's head in the log (bt_h4_shown), while bt_trace lasts: > to the controller, < from it, = answered here, ~ sent
++ * in its place */
+ static void
+ trace_packet(char way, const uint8_t *p, unsigned n)
+ {
+ 	char line[3 * 24 + 1];
+-	unsigned at = 0;
++	unsigned at = 0, shown = bt_h4_shown(p, n);
+ 
+ 	if (said >= trace) {
+ 		return;
+ 	}
+-	if (trace_some && n >= 4 && p[0] == BT_H4_EVENT && p[1] == 0x3e && (p[3] == 0x02 || p[3] == 0x0d)) {
++	if (n >= 4 && p[0] == BT_H4_EVENT && p[1] == 0x3e && (p[3] == 0x02 || p[3] == 0x0d)) {
+ 		return;
+ 	}
+ 	said++;
+-	for (unsigned i = 0; i < n && i < 24; i++) {
++	for (unsigned i = 0; i < shown; i++) {
+ 		at += (unsigned)snprintf(line + at, sizeof(line) - at, "%02x ", p[i]);
+ 	}
+-	say("bt: %c#%u %u bytes: %s%s\n", way, said, n, line, n > 24 ? "..." : "");
++	say("bt: %c#%u %u bytes: %s%s\n", way, said, n, line, n > shown ? "..." : "");
+ }
+ 
+ static LCK_GRP_DECLARE(bt_host_lck_grp, "board-bt");
+diff --git a/workbench/README.md b/workbench/README.md
+index 9654339a..4beec1c0 100644
+--- a/workbench/README.md
++++ b/workbench/README.md
+@@ -96,7 +96,7 @@ installed is left out, and said.
+ | `ufs_whitelist_test.c` | The one check every command of the kernel's own UFS driver passes before it reaches the controller (`board/ufshc.c`), as it is | The driver's own cases, and its verdict said in a line kept whole; every SCSI operation with every flag and data direction: what passes is only ever on the list of reads, never with the W flag or data to the device; only SCSI commands of the SCSI set, of the UFS type, to a unit reads may go to; a read whose length is not what is expected, of no block, without the R flag or without data from the device does not pass. Mutations that let a WRITE through, drop the direction check or the unit check are each caught. |
+ | `ufs_native_read_test.c` | How the kernel's own UFS driver reads (`board/ufshc.c`, `ufshc_read()`), against a model of the controller: registers of the test's memory and a thread that does what slot 0's command says when its doorbell bit is set | The bytes asked for and no others, across a part of a block; a bufferful a command; the doorbell rung only while this kernel's list is the one in and running and the loader does not take it back; an answer that is not good is an error, counted, with nothing copied; a controller slower than the spin is waited for by the poller; nothing before the driver is usable or once it is off or closed. |
+ | `bt_uart_test.c` | The Bluetooth controller's power, UART and identification (`board/bt_uart.c`), its firmware sent and the controller handed to Darwin (`bt=2`), against models of GENI, GCC, RPMh, TLMM, SPMI and a controller | Nothing is written before everything is inspected; each refusal says why; the four UART configurations in turn; HCI_Reset and the version read; a patch and a configuration sent whole, each segment answered as the patch's mode says, a refusal, a missing or unknown file and an unanswered reset each stopping the bring-up; packets longer than the FIFO sent as it empties, whole packets read and the line brought back in step |
+-| `bt_hci_test.c`, `bt_qca_test.c`, `bt_queue_test.c` | What is answered or changed between bluetoothd and the controller (`board/bt_hci.h`), the firmware's files and segments (`board/bt_qca.h`), the two queues between them (`board/bt_queue.h`) | Packets' lengths; the vendor commands' answers with what bluetoothd's parsers read; the controller's events as bluetoothd is to see them; a TLV patch, a configuration and an ELF file told apart, every byte in segments of 243, the answers each mode leaves out; the line and the ring held to a plain list over twenty thousand steps |
++| `bt_hci_test.c`, `bt_qca_test.c`, `bt_queue_test.c` | What is answered or changed between bluetoothd and the controller (`board/bt_hci.h`), the firmware's files and segments (`board/bt_qca.h`), the two queues between them (`board/bt_queue.h`) | Packets' lengths; no key, pairing code or connection's data in a log; the vendor commands' answers with what bluetoothd's parsers read; the controller's events as bluetoothd is to see them; a TLV patch, a configuration and an ELF file told apart, every byte in segments of 243, the answers each mode leaves out; the line and the ring held to a plain list over twenty thousand steps |
+ | `bt_host_test.c` | Darwin's side of Bluetooth (`board/bt_host.c`): its kernel control com.apple.uart.sk.bluetooth called as XNU's sockets call it, in front of a controller that keeps what it is sent (Skywalk a stand-in that opens no channel) | One socket at a time: a second refused while one is connected, the first one's half-written packet reaching the controller whole; a write, or the UART's settings, from a socket that is not the connected one refused and changing nothing |
+ | `bt_wcn6750_test.c` | redwood's WCN6750 driver's plain parts (`board/bt_wcn6750_qca.h`, with `board/bt_queue.h`), on the phone's own byte strings | The controller's version answer and its fields; the NVM made fit (the address tag, the transport, deep sleep kept or left as the phone's file has it) in a file with and without its outer header; the patch's segments and their answers; the ring across its end |
+ | `scmi_perf_test.c` | The CPU performance diagnostics over SCMI (`board/scmi_perf.c`), unchanged, against a firmware behind the channel's shared memory and doorbell | The version, the domains and each one's level and limits are read and said; no more than four domains; a firmware that does not answer, answers with an error, with another message's token, refuses, or answers longer than the shared memory (by a word, or more) is believed in nothing; an answer that fills it is taken; a channel the board describes wrong (no shared memory, no mailbox, a doorbell past the page or off a word) is said and nothing is asked, a doorbell in the page's last word is rung; a level read back with an error after a set is said as none; only when asked, on a board that lists it. In every scenario every message asked is one that only reads. |
+diff --git a/workbench/bt_hci_test.c b/workbench/bt_hci_test.c
+index f1ead3cc..9ec50234 100644
+--- a/workbench/bt_hci_test.c
++++ b/workbench/bt_hci_test.c
+@@ -59,6 +59,38 @@ lengths(void)
+ 	CHECK(bt_h4_length((const uint8_t[]){ 5, 0, 0, 0xff, 0xff }, 5) <= BT_H4_MOST, "nothing is longer than the longest");
+ }
+ 
++/* how much of a packet a log may have: no key of a paired device, no data of a connection */
++static void
++shown_in_a_log(void)
++{
++	static const struct { uint8_t b[8]; unsigned length, shown; } cases[] = {
++		{ { 1, 0x03, 0x0c, 0 }, 4, 4 }, { { 4, 0x0e, 0x44, 1, 0x02, 0x10 }, 71, 24 }, { { 4, 0x0f, 4, 0, 1, 1, 4 }, 7, 7 },
++		/* the commands with a key, a code or out-of-band data */
++		{ { 1, 0x11, 0x0c, 23 }, 27, 4 }, { { 1, 0x0b, 0x04, 22 }, 26, 4 }, { { 1, 0x0d, 0x04, 23 }, 27, 4 },
++		{ { 1, 0x2e, 0x04, 10 }, 14, 4 }, { { 1, 0x30, 0x04, 38 }, 42, 4 }, { { 1, 0x45, 0x04, 70 }, 74, 4 },
++		{ { 1, 0x17, 0x20, 32 }, 36, 4 }, { { 1, 0x19, 0x20, 28 }, 32, 4 }, { { 1, 0x1a, 0x20, 18 }, 22, 4 },
++		{ { 1, 0x27, 0x20, 39 }, 43, 4 },
++		/* a vendor's: what is in them is not known, its number and sub-command are enough */
++		{ { 1, 0xe9, 0xfc, 57, 0x37, 2 }, 61, 8 },
++		/* the events with one */
++		{ { 4, 0x15, 23 }, 26, 3 }, { { 4, 0x18, 23 }, 26, 3 }, { { 4, 0x3b, 10 }, 13, 3 }, { { 4, 0x3e, 34, 9 }, 37, 4 },
++		{ { 4, 0x0e, 36, 1, 0x57, 0x0c, 0 }, 39, 7 }, { { 4, 0x0e, 68, 1, 0x7d, 0x0c, 0 }, 71, 7 },
++		{ { 4, 0x0e, 20, 1, 0x17, 0x20, 0 }, 23, 7 },
++		/* data: the handle, the lengths and the channel; of a fragment that goes on, and of sound, the header */
++		{ { 2, 0x40, 0x20, 21, 0, 17, 0, 6 }, 26, 9 }, { { 2, 0x40, 0x10, 27, 0 }, 32, 5 }, { { 3, 1, 0, 60 }, 64, 4 },
++		{ { 5, 1, 0, 60, 0 }, 65, 5 },
++	};
++
++	for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
++		uint8_t packet[80] = { 0 };
++
++		memcpy(packet, cases[i].b, sizeof(cases[i].b));
++		CHECK(bt_h4_shown(packet, cases[i].length) == cases[i].shown, "case %u: %u bytes, not %u", i,
++		    bt_h4_shown(packet, cases[i].length), cases[i].shown);
++	}
++	CHECK(bt_h4_shown((const uint8_t[]){ 4 }, 1) == 1 && bt_h4_shown((const uint8_t[]){ 1, 0x0b }, 2) == 2, "no more than there is");
++}
++
+ /* what a host wrote, as a run of bytes: the whole packet at its head, nothing until it is all there, and a run that is
+  * no host's thrown away */
+ static void
+@@ -188,7 +220,7 @@ int
+ main(int argc, char **argv)
+ {
+ 	static const struct { const char *name; void (*run)(void); } scenarios[] = {
+-		{ "lengths", lengths }, { "from_host", from_host }, { "to_the_controller", to_the_controller }, { "erroneous_data_reporting", erroneous_data_reporting },
++		{ "lengths", lengths }, { "shown_in_a_log", shown_in_a_log }, { "from_host", from_host }, { "to_the_controller", to_the_controller }, { "erroneous_data_reporting", erroneous_data_reporting },
+ 		{ "legacy_le", legacy_le }, { "vendor_commands", vendor_commands }, { "vendor_events", vendor_events },
+ 		{ "supported_commands", supported_commands },
+ 	};

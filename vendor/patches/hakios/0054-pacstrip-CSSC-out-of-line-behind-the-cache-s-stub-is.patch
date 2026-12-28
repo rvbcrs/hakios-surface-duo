@@ -1,0 +1,537 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: rvbcrs <11782065+rvbcrs@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 23:09:54 +0100
+Subject: [PATCH 54/63] pacstrip: CSSC out of line, behind the cache's stub
+ islands
+
+An iOS built for ARMv8.9 (the iPhone Duo's 27.2) has some 680 thousand SMAX,
+UMAX, SMIN, UMIN, CTZ, CNT and ABS in its shared cache, and each is a trap on
+an older core: one to two million a second while the interface moves. None has
+a single older instruction that does the same, so each becomes a B to a few
+that do, and a B back.
+
+They go behind the stub islands of the file that follows the code. The cache
+builder leaves a hole up to the next 4 MB there, all of it in a B's reach. The
+file's one mapping and its signature grow. Where data follows the islands at
+once, the ones before the code take them. Flags that code after it may still
+read are kept.
+
+Nothing in libcorecrypto moves: it sums its own code. A word between two
+doubles of a table is no instruction and stays as it is, whatever it looks
+like: libsystem_m has 13 of those.
+---
+ arch/arm64/tools/pacstrip.c | 419 +++++++++++++++++++++++++++++++++++-
+ 1 file changed, 408 insertions(+), 11 deletions(-)
+
+diff --git a/arch/arm64/tools/pacstrip.c b/arch/arm64/tools/pacstrip.c
+index 85534fba..e4b61e06 100644
+--- a/arch/arm64/tools/pacstrip.c
++++ b/arch/arm64/tools/pacstrip.c
+@@ -42,9 +42,17 @@
+  *   CPA (checked pointer arithmetic, ARMv9.5, 4.7 million words of the iPhone Duo's cache):
+  *   ADDPT/SUBPT Xd,Xn,Xm,LSL #a      -> ADD/SUB (shifted register); with SP: (extended register, UXTX, a <= 4)
+  *   MADDPT/MSUBPT                    -> MADD/MSUB (the same without the check)
++ *
++ * Out of line (a cache only): CSSC (SMAX, UMAX, SMIN, UMIN, CTZ, CNT, ABS; ARMv8.9, some 680 thousand words of
++ * the iPhone Duo's cache) has no one instruction that does the same before it. Each becomes a B to a few
++ * instructions that do, and a B back. They go behind the stub islands of the file that follows the code: its
++ * mapping grows into the hole the cache builder leaves there, up to the next 4 MB, all of it in a B's reach.
++ * Flags the code after it may still read are kept. libcorecrypto stays as it is: it sums its own code (FIPS).
++ *
+  * Hint-space PAC (PACIBSP, AUTIBSP, XPACLRI, *1716, ...) are NOPs on ARMv8.2 and stay. Everything
+  * else such a CPU cannot execute is counted as left over (for the kernel's EL0 emulator), per class and
+- * per image. Data words inside code sections that happen to match are rewritten too (upper bound).
++ * per image. Data words inside code sections that happen to match are rewritten too (upper bound), but for
++ * those of a table of doubles (libsystem_m's logarithms): between two words no processor has an instruction for.
+  */
+ #define _GNU_SOURCE /* copy_file_range */
+ #include <errno.h>
+@@ -275,6 +283,122 @@ classify(uint32_t x, uint32_t *out)
+ 	return C_NONE;
+ }
+ 
++/* ---- CSSC out of line ---- */
++
++#define OOL_MAX 12 /* words, the branch back included */
++
++static int
++is_cssc(uint32_t x)
++{
++	return (x & 0x7ffff800u) == 0x5ac01800u || (x & 0x7ffffc00u) == 0x5ac02000u ||
++	    (x & 0x7ff00000u) == 0x11c00000u || (x & 0x7fe0f000u) == 0x1ac06000u;
++}
++
++/*
++ * What does x's work on ARMv8.0, into o; the number of instructions, 0 when there is none (into or from register 31
++ * where that would be SP). keepflags: NZCV is as it was afterwards. No register but Rd changes; what else is needed
++ * is kept below the 128 bytes under SP that belong to the function (Apple's arm64 ABI).
++ */
++static int
++outline(uint32_t x, int keepflags, uint32_t *o)
++{
++	uint32_t sf = x & 0x80000000u, d = x & 31, n = (x >> 5) & 31, m = (x >> 16) & 31;
++	/* in the order of the opcode: SMAX, UMAX, SMIN, UMIN; Rd = Rn when Rn is GE, HS, LE, LS of the other */
++	static const uint32_t cond[4] = { 10, 2, 13, 9 };
++	uint32_t t = 0;
++	int i = 0, flags = 1;
++
++	if (d == 31)
++		return 0;
++	if ((x & 0x7ffffc00u) == 0x5ac01800u) {                 /* CTZ */
++		o[i++] = 0x5ac00000u | sf | n << 5 | d;         /* RBIT Rd, Rn */
++		o[i++] = 0x5ac01000u | sf | d << 5 | d;         /* CLZ Rd, Rd */
++		return i;
++	}
++	if ((x & 0x7ffffc00u) == 0x5ac01c00u) {                 /* CNT */
++		o[i++] = 0x3c800c00u | (-144 & 0x1ff) << 12 | 31 << 5 | 31; /* STR Q31, [SP, #-144]! */
++		o[i++] = (sf ? 0x9e670000u : 0x1e270000u) | n << 5 | 31;    /* FMOV D31, Xn or S31, Wn */
++		o[i++] = 0x0e205800u | 31 << 5 | 31;            /* CNT V31.8B, V31.8B */
++		o[i++] = 0x0e31b800u | 31 << 5 | 31;            /* ADDV B31, V31.8B */
++		o[i++] = 0x1e260000u | 31 << 5 | d;             /* FMOV Wd, S31 */
++		o[i++] = 0x3cc00400u | 144 << 12 | 31 << 5 | 31; /* LDR Q31, [SP], #144 */
++		return i;
++	}
++	if ((x & 0x7ff00000u) == 0x11c00000u && n == 31)
++		return 0;
++	if (!keepflags)
++		flags = 0;
++	if (flags) {
++		while (t == d || t == n || t == m)
++			t++;
++		o[i++] = 0xf8000c00u | (-144 & 0x1ff) << 12 | 31 << 5 | t; /* STR Xt, [SP, #-144]! */
++		o[i++] = 0xd53b4200u | t;                       /* MRS Xt, NZCV */
++	}
++	if ((x & 0x7ffffc00u) == 0x5ac02000u) {                 /* ABS */
++		o[i++] = 0x6b1f001fu | sf | n << 5;             /* CMP Rn, ZR */
++		o[i++] = 0x5a800400u | sf | n << 16 | 5 << 12 | n << 5 | d; /* CSNEG Rd, Rn, Rn, PL */
++	} else if ((x & 0x7ff00000u) == 0x11c00000u) {          /* by immediate: max(n, k) = max(n - k, 0) + k */
++		uint32_t op = (x >> 18) & 3, k = (x >> 10) & 0xff;
++		int neg = !(op & 1) && (k & 0x80);
++
++		if (neg)
++			k = 0x100 - k;
++		o[i++] = (neg ? 0x31000000u : 0x71000000u) | sf | k << 10 | n << 5 | d; /* SUBS (or ADDS) Rd, Rn, #k */
++		o[i++] = 0x1a800000u | sf | 31 << 16 | cond[op] << 12 | d << 5 | d;     /* CSEL Rd, Rd, ZR, cond */
++		if (k)
++			o[i++] = (neg ? 0x51000000u : 0x11000000u) | sf | k << 10 | d << 5 | d; /* ADD (or SUB) */
++	} else {                                                /* by register */
++		uint32_t op = (x >> 10) & 3;
++
++		o[i++] = 0x6b00001fu | sf | m << 16 | n << 5;   /* CMP Rn, Rm */
++		o[i++] = 0x1a800000u | sf | m << 16 | cond[op] << 12 | n << 5 | d; /* CSEL Rd, Rn, Rm, cond */
++	}
++	if (flags) {
++		o[i++] = 0xd51b4200u | t;                       /* MSR NZCV, Xt */
++		o[i++] = 0xf8400400u | 144 << 12 | 31 << 5 | t; /* LDR Xt, [SP], #144 */
++	}
++	return i;
++}
++
++/*
++ * Whether x reads NZCV or may (1), sets all of it (-1) or leaves it (0). What no compiler puts in a program for this
++ * processor, or what is not known, reads it.
++ */
++static int
++nzcv(uint32_t x)
++{
++	if ((x & 0xffff0000u) == 0 || (x & 0xffe0001fu) == 0xd4200000u)
++		return -1;                                      /* UDF, BRK: nothing comes after it */
++	if ((x & 0xff000000u) == 0x54000000u ||                 /* B.cond */
++	    (x & 0x1fe00000u) == 0x1a000000u ||                 /* ADC, SBC, RMIF, SETF */
++	    (x & 0x1fe00000u) == 0x1a400000u ||                 /* CCMP, CCMN */
++	    (x & 0x1fe00000u) == 0x1a800000u ||                 /* CSEL, CSINC, CSINV, CSNEG */
++	    (x & 0xff200c00u) == 0x1e200c00u ||                 /* FCSEL */
++	    (x & 0xff200c00u) == 0x1e200400u ||                 /* FCCMP */
++	    (x & 0xffffffe0u) == 0xd53b4200u ||                 /* MRS Xt, NZCV */
++	    (x & 0xffffff9fu) == 0xd500401fu ||                 /* CFINV, XAFLAG, AXFLAG */
++	    (x & 0x3b200c00u) == 0x19000400u ||                 /* CPY*, SET* (MOPS) */
++	    (x & 0x1a000000u) == 0 ||                           /* reserved, SME, SVE */
++	    (x & 0xff000000u) == 0xd4000000u)                   /* SVC and its like */
++		return 1;
++	if ((x & 0x3f800000u) == 0x31000000u ||                 /* ADDS, SUBS (immediate) */
++	    (x & 0x3f000000u) == 0x2b000000u ||                 /* ADDS, SUBS (register) */
++	    (x & 0x7f000000u) == 0x6a000000u ||                 /* ANDS, BICS */
++	    (x & 0x7f800000u) == 0x72000000u ||                 /* ANDS (immediate) */
++	    (x & 0xff20fc07u) == 0x1e202000u ||                 /* FCMP, FCMPE */
++	    (x & 0xffffffe0u) == 0xd51b4200u)                   /* MSR NZCV, Xt */
++		return -1;
++	return 0;
++}
++
++struct site {
++	uint64_t addr;
++	uint32_t image;
++	int8_t class;
++};
++static struct site *sites;
++static uint64_t nsites, capsites, moved, moved_words, kept_flags;
++
+ /* ---- statistics ---- */
+ 
+ struct image {
+@@ -286,20 +410,34 @@ struct image {
+ 
+ static struct image *images;
+ static uint32_t nimages;
+-static uint64_t rew[NREW], left[NLEFT], hint, words, sections, shared_bytes;
++static uint64_t rew[NREW], left[NLEFT], hint, words, sections, shared_bytes, table_words;
+ static uint32_t stubmaps;
+ static uint64_t gap_rew[NREW], gap_left[NLEFT], gap_hint, gap_words;
+ static int dowrite;
+ 
++/* the upper half of a double from 2^-31 to 2 or its negative, or such a float: unallocated as an instruction */
++static int
++is_constant(uint32_t x)
++{
++	return (x & 0x7e000000u) == 0x3e000000u;
++}
++
++/* addr: unslid address of w[0] in a cache; 0 in a Mach-O, where nothing goes out of line */
+ static void
+-process(uint32_t *w, uint64_t n, struct image *im)
++process(uint32_t *w, uint64_t n, struct image *im, uint64_t addr)
+ {
++	int ool = dowrite && addr && !strstr(im->path, "/libcorecrypto");
++
+ 	for (uint64_t i = 0; i < n; i++) {
+ 		uint32_t out;
+ 		int c = classify(w[i], &out);
+ 
+ 		if (c == C_NONE)
+ 			continue;
++		if (i > 0 && i + 1 < n && is_constant(w[i - 1]) && is_constant(w[i + 1])) {
++			table_words++;
++			continue;
++		}
+ 		if (c < NREW) {
+ 			rew[c]++;
+ 			if (dowrite)
+@@ -310,6 +448,15 @@ process(uint32_t *w, uint64_t n, struct image *im)
+ 			left[c - LEFT0]++;
+ 			im->left[c - LEFT0]++;
+ 			im->lefttotal++;
++			if (ool && is_cssc(w[i])) {
++				if (nsites == capsites) {
++					capsites = capsites ? capsites * 2 : 1 << 20;
++					sites = realloc(sites, capsites * sizeof(*sites));
++				}
++				sites[nsites].addr = addr + 4 * i;
++				sites[nsites].image = (uint32_t)(im - images);
++				sites[nsites++].class = (int8_t)(c - LEFT0);
++			}
+ 		}
+ 	}
+ 	words += n;
+@@ -369,9 +516,15 @@ report(int census, int cache)
+ 		printf("%12llu  %s\n", (unsigned long long)rew[c], rew_name[c]);
+ 		total_rew += rew[c];
+ 	}
++	if (moved)
++		printf("%12llu  CSSC out of line, %llu bytes; the flags kept in %llu of them\n", (unsigned long long)moved,
++		    (unsigned long long)moved_words * 4, (unsigned long long)kept_flags);
+ 	printf("%12llu  total\n\nkept (hint space, NOP on ARMv8.2):\n%12llu  PACI*SP/Z, AUTI*SP/Z, *1716, "
+ 	    "XPACLRI\n\nleft over (UNDEFINED on ARMv8.2, for the EL0 emulator):\n",
+-	    (unsigned long long)total_rew, (unsigned long long)hint);
++	    (unsigned long long)(total_rew + moved), (unsigned long long)hint);
++	if (table_words)
++		printf("%12llu  words of a table of doubles that look like one of all these, kept\n",
++		    (unsigned long long)table_words);
+ 	for (int l = 0; l < NLEFT; l++) {
+ 		printf("%12llu  %s\n", (unsigned long long)left[l], left_class[l].name);
+ 		total_left += left[l];
+@@ -700,14 +853,247 @@ resign(uint8_t *base, uint64_t size, uint64_t sigoff, uint64_t sigsize)
+ 	}
+ }
+ 
++/*
++ * Whether no code from addr on reads the flags as they are there. A call and a return end it: NZCV is not kept over
++ * either. budget: the instructions still to be looked at, over all the paths; when they are used up, the answer is no.
++ */
++static int
++flags_dead(uint64_t addr, int *budget)
++{
++	while ((*budget)-- > 0) {
++		const uint8_t *p = resolve(addr, 4, NULL);
++		uint32_t x;
++		int r;
++
++		if (!p)
++			return 0;
++		memcpy(&x, p, 4);
++		if ((x & 0xfc000000u) == 0x94000000u || (x & 0xfffffc1fu) == 0xd63f0000u ||
++		    (x & 0xfffffc1fu) == 0xd65f0000u)
++			return 1;                               /* BL, BLR, RET */
++		if ((x & 0xfe000000u) == 0xd6000000u)
++			return 0;                               /* BR: a tail call, or a switch */
++		if ((x & 0xfc000000u) == 0x14000000u) {         /* B */
++			addr += (int64_t)((uint64_t)x << 38) >> 36;
++			continue;
++		}
++		if ((x & 0x7e000000u) == 0x74000000u)
++			return 0;                               /* CB<cond> (CMPBR) */
++		if ((x & 0x7e000000u) == 0x34000000u) {         /* CBZ, CBNZ */
++			if (!flags_dead(addr + ((int64_t)((uint64_t)(x >> 5) << 45) >> 43), budget))
++				return 0;
++		} else if ((x & 0x7e000000u) == 0x36000000u) {  /* TBZ, TBNZ */
++			if (!flags_dead(addr + ((int64_t)((uint64_t)(x >> 5) << 50) >> 48), budget))
++				return 0;
++		} else if ((r = nzcv(x)) != 0) {
++			return r < 0;
++		}
++		addr += 4;
++	}
++	return 0;
++}
++
++struct cfile {
++	const char *path;
++	uint8_t *map;
++	uint64_t size;
++};
++
++static void
++wr32(uint8_t *p, uint32_t v)
++{
++	memcpy(p, &v, 4);
++}
++
++static void
++wr64(uint8_t *p, uint64_t v)
++{
++	memcpy(p, &v, 8);
++}
++
++static void
++wbe32(uint8_t *p, uint32_t v)
++{
++	p[0] = (uint8_t)(v >> 24);
++	p[1] = (uint8_t)(v >> 16);
++	p[2] = (uint8_t)(v >> 8);
++	p[3] = (uint8_t)v;
++}
++
++#define CACHE_PAGE 0x4000ull
++
++/*
++ * The cache file cf, whose one mapping m is stub islands, with n words of code more behind them. The mapping ends
++ * where the signature begins, so the signature moves on, and its CodeDirectory gets a slot for every new page
++ * (resign() fills them all in). 0 when the file is not made as is expected here; it is untouched then.
++ */
++static int
++grow(struct cfile *cf, struct cmap *m, const uint32_t *code, uint64_t n)
++{
++	uint8_t *h = cf->map, *sig, *cd;
++	uint64_t sigoff = rd64(h + 0x28), sigsize = rd64(h + 0x30), size = (m->size + n * 4 + CACHE_PAGE - 1) & ~(CACHE_PAGE - 1);
++	uint32_t moff = rd32(h + 0x10), wsoff = rd32(h + 0x138), len, cdoff, cdlen, hashoff, slots, count;
++	uint64_t add = (size - m->size) / CACHE_PAGE, newsig;
++
++	if (rd32(h + 0x14) != 1 || m->off != 0 || m->size != sigoff || (m->size & (CACHE_PAGE - 1)) ||
++	    sigoff + sigsize != cf->size || moff < 0x140 || rd32(h + 0x13c) != 1 || wsoff + 56ull > sigoff || sigsize < 64)
++		return 0;
++	sig = h + sigoff;
++	len = be32(sig + 4);
++	count = be32(sig + 8);
++	cdoff = be32(sig + 16);
++	if (be32(sig) != 0xfade0cc0u || len > sigsize || count < 1 || count > 8 || cdoff + 48ull > len)
++		return 0;
++	cd = sig + cdoff;
++	cdlen = be32(cd + 4);
++	hashoff = be32(cd + 16);
++	slots = be32(cd + 28);
++	/* one CodeDirectory, SHA-256 over 16 KB pages, its page hashes last in it, and no other blob before it */
++	if (be32(cd) != 0xfade0c02u || cd[36] != 32 || cd[39] != 14 || hashoff + slots * 32 != cdlen || cdoff + cdlen > len ||
++	    be32(cd + 32) != sigoff || slots != sigoff / CACHE_PAGE)
++		return 0;
++	for (uint32_t k = 1; k < count; k++)
++		if (be32(sig + 16 + 8 * k) < cdoff + cdlen || be32(sig + be32(sig + 16 + 8 * k)) == 0xfade0c02u)
++			return 0;
++	newsig = (len + add * 32 + CACHE_PAGE - 1) & ~(CACHE_PAGE - 1);
++	if (newsig < sigsize)
++		newsig = sigsize;
++
++	uint8_t *old = malloc(len);
++	memcpy(old, sig, len);
++	unmap_file(cf->map, cf->size);
++	if (truncate(cf->path, (off_t)sigoff) != 0 || truncate(cf->path, (off_t)(size + newsig)) != 0)
++		die("grow", cf->path);
++	cf->map = h = m->base = map_file(cf->path, 1, &cf->size);
++	m->filesize = cf->size;
++	memcpy(h + m->size, code, n * 4);
++	wr64(h + moff + 8, size);
++	wr64(h + wsoff + 8, size);
++	wr64(h + 0x28, size);
++	wr64(h + 0x30, newsig);
++
++	uint32_t head = cdoff + cdlen, more = (uint32_t)add * 32;
++	sig = h + size;
++	memcpy(sig, old, head);
++	memcpy(sig + head + more, old + head, len - head);
++	wbe32(sig + 4, len + more);
++	for (uint32_t k = 1; k < count; k++)
++		wbe32(sig + 16 + 8 * k, be32(old + 16 + 8 * k) + more);
++	wbe32(sig + cdoff + 4, cdlen + more);
++	wbe32(sig + cdoff + 28, slots + (uint32_t)add);
++	wbe32(sig + cdoff + 32, (uint32_t)size);
++	free(old);
++	m->size = size;
++	return 1;
++}
++
++#define REACH 0x8000000ll /* of a B, either way */
++
++static uint32_t
++branch(uint64_t from, uint64_t to)
++{
++	return 0x14000000u | (uint32_t)((to - from) >> 2 & 0x3ffffffu);
++}
++
++/* the room behind the mapping s, up to the next one */
++static uint64_t
++hole(uint32_t s)
++{
++	return s + 1 < ncmaps ? cmaps[s + 1].addr - (cmaps[s].addr + cmaps[s].size) : 0;
++}
++
++/* the stub islands whose file takes what the code of mapping t has out of line: the next, or the ones before it where
++ * something follows the next at once (the last code before a data file); ncmaps when there are none */
++static uint32_t
++islands_for(uint32_t t)
++{
++	uint32_t s;
++
++	for (s = t + 1; s < ncmaps && !(cmaps[s].flags & DYLD_CACHE_MAPPING_TEXT_STUBS); s++)
++		;
++	if (s < ncmaps && hole(s) >= CACHE_PAGE)
++		return s;
++	for (s = t; s-- > 0;)
++		if (cmaps[s].flags & DYLD_CACHE_MAPPING_TEXT_STUBS)
++			return hole(s) >= CACHE_PAGE ? s : ncmaps;
++	return ncmaps;
++}
++
++/* The CSSC words in sites[] out of line. What finds no room in a B's reach stays as it is, for the kernel. */
++static void
++move_cssc(struct cfile *cf, int nfiles)
++{
++	uint32_t *home_map = malloc((nsites + 1) * sizeof(*home_map));
++
++	for (uint64_t k = 0, t = 0; k < nsites; k++) {              /* (both ascend) */
++		uint32_t before = (uint32_t)t;
++
++		while (sites[k].addr >= cmaps[t].addr + cmaps[t].size)
++			t++;
++		home_map[k] = k && t == before ? home_map[k - 1] : islands_for((uint32_t)t);
++	}
++	for (uint32_t s = 0; s < ncmaps; s++) {
++		uint64_t n = 0, nw = 0, base = cmaps[s].addr + cmaps[s].size, *home;
++		uint32_t *code;
++		struct cfile *f = NULL;
++
++		for (uint64_t k = 0; k < nsites; k++)
++			n += home_map[k] == s;
++		if (!n)
++			continue;
++		for (int i = 0; i < nfiles; i++)
++			if (cf[i].map && cf[i].map == cmaps[s].base)
++				f = &cf[i];
++		code = malloc(n * (OOL_MAX + 1) * 4);
++		home = calloc(nsites, sizeof(*home));
++		for (uint64_t k = 0; k < nsites; k++) {
++			uint32_t x, o[OOL_MAX];
++			int budget = 256, dead, words;
++			uint64_t at = base + nw * 4, back;
++
++			if (home_map[k] != s)
++				continue;
++			dead = flags_dead(sites[k].addr + 4, &budget);
++			memcpy(&x, resolve(sites[k].addr, 4, NULL), 4);
++			words = outline(x, !dead, o);
++			back = at + 4 * (uint64_t)words;                /* of the branch back */
++			if (words == 0 || back + 4 > base + hole(s) || (int64_t)(at - sites[k].addr) >= REACH ||
++			    (int64_t)(sites[k].addr - at) > REACH || (int64_t)(back - sites[k].addr - 4) > REACH ||
++			    (int64_t)(sites[k].addr + 4 - back) >= REACH)
++				continue;
++			memcpy(code + nw, o, 4 * (size_t)words);
++			code[nw + words] = branch(back, sites[k].addr + 4);
++			nw += (uint64_t)words + 1;
++			home[k] = at;
++			/* (CTZ and CNT leave the flags alone in any case) */
++			kept_flags += !dead && (x & 0x7ffff800u) != 0x5ac01800u;
++		}
++		if (nw && f && grow(f, &cmaps[s], code, nw)) {
++			for (uint64_t k = 0; k < nsites; k++) {
++				struct image *im = &images[sites[k].image];
++
++				if (!home[k])
++					continue;
++				wr32(resolve(sites[k].addr, 4, NULL), branch(sites[k].addr, home[k]));
++				left[sites[k].class]--;
++				im->left[sites[k].class]--;
++				im->lefttotal--;
++				moved++;
++			}
++			moved_words += nw;
++		} else {
++			fprintf(stderr, "warning: %s: not made as expected, the CSSC around it stays\n", cmaps[s].path);
++		}
++		free(code);
++		free(home);
++	}
++	free(home_map);
++}
++
+ static int
+ do_cache(int census, const char *outdir, int nfiles, char **files)
+ {
+-	struct cfile {
+-		const char *path;
+-		uint8_t *map;
+-		uint64_t size;
+-	} *cf = calloc((size_t)nfiles, sizeof(*cf));
++	struct cfile *cf = calloc((size_t)nfiles, sizeof(*cf));
+ 	uint64_t *haddr = NULL;
+ 	uint64_t nhaddr = 0, caphaddr = 0;
+ 	const char **hpath = NULL;
+@@ -972,7 +1358,7 @@ do_cache(int census, const char *outdir, int nfiles, char **files)
+ 			} else if (!(m->initprot & VM_PROT_EXECUTE)) {
+ 				nonexec += chunk;
+ 			} else {
+-				process((uint32_t *)p, chunk / 4, &images[ranges[r].image]);
++				process((uint32_t *)p, chunk / 4, &images[ranges[r].image], s);
+ 				if (ndone && done[ndone - 1].addr + done[ndone - 1].size == s) {
+ 					done[ndone - 1].size += chunk;
+ 				} else {
+@@ -1021,6 +1407,7 @@ do_cache(int census, const char *outdir, int nfiles, char **files)
+ 		}
+ 	}
+ 
++	move_cssc(cf, nfiles);
+ 	report(census, 1);
+ 	for (int i = 0; i < nfiles; i++) {
+ 		if (!census && cf[i].size > 0x38 && memcmp(cf[i].map, "dyld_v1", 7) == 0)
+@@ -1122,7 +1509,7 @@ do_macho(int census, const char *in, const char *out)
+ 				}
+ 				printf("  %.16s,%.16s  offset %#x size %#llx%s\n", sec + 16, sec, off,
+ 				    (unsigned long long)size, code == 2 ? " (flags 0, named as code)" : "");
+-				process((uint32_t *)(f + soff + off), size / 4, &im);
++				process((uint32_t *)(f + soff + off), size / 4, &im, 0);
+ 				sections++;
+ 			}
+ 		}
+@@ -1203,6 +1590,16 @@ main(int argc, char **argv)
+ 				printf("%08x  %08x  hint PAC (kept)\n", x, x);
+ 			else
+ 				printf("%08x  left  %s\n", x, left_class[c - LEFT0].name);
++			/* out of line in a cache: with the flags free to change, and with them kept */
++			for (int keep = 0; c >= LEFT0 && c < C_HINT && is_cssc(x) && keep < 2; keep++) {
++				uint32_t o[OOL_MAX];
++				int n = outline(x, keep, o);
++
++				printf("          %s:", keep ? "keep" : "free");
++				for (int i = 0; i < n; i++)
++					printf(" %08x", o[i]);
++				printf("\n");
++			}
+ 		}
+ 		return 0;
+ 	}

@@ -119,6 +119,23 @@ class RamTests(unittest.TestCase):
         # its first steps alone: not kept on, no sensor asked for
         self.assertTrue({'adsp=0', 'sensors=0', 'adsp_step=2'} <= set(words(sensors=2)))
 
+    def test_bluetooth_is_off_unless_asked(self):
+        self.assertEqual(['bt=0'], [word for word in ram.boot_args().split() if word.startswith('bt=')])
+        self.assertEqual(['bt=2'], [word for word in ram.boot_args(bluetooth=2).split() if word.startswith('bt=')])
+
+    def test_sound_is_off_unless_asked_and_goes_with_the_sensor_dsp(self):
+        def words(**more):
+            args = ram.boot_args(**more).split()
+            names = [word.split('=')[0] for word in args]
+            self.assertEqual(len(names), len(set(names)), 'a boot-arg given twice')
+            return set(args)
+        self.assertIn('sound=0', words())
+        self.assertFalse([word for word in words() if word.startswith('dsp_audio')])
+        self.assertTrue({'sound=4', 'sound_below=0', 'dsp_audio=1', 'adsp=1', 'sensors=2'} <= words(audio=4, sensors=ram.SENSOR_STEPS))
+        # by itself: the sensor DSP stays off. A test tone: at its own level, 30 dB down
+        self.assertTrue({'sound=3', 'dsp_audio=1', 'adsp=0'} <= words(audio=3))
+        self.assertNotIn('sound_below=0', words(audio=3))
+
     def test_gpu_firmware_must_be_the_pinned_files(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

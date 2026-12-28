@@ -50,6 +50,7 @@ tools/ulog_ram.py
 
 tests/fake_phone.py
 tests/fb_scale.c
+tests/pacstrip_cssc_host.c
 tests/ram_payload_host.c
 tests/ram_payload_lzma_host.c
 tests/ram_payload_relocation_host.c
@@ -71,6 +72,7 @@ tests/test_kit_release.py
 tests/test_kit_start.py
 tests/test_kit_storage.py
 tests/test_openduet.py
+tests/test_pacstrip_cssc.py
 tests/test_ram_payload.py
 tests/test_ram_payload_lzma.py
 tests/test_twrp_zip.py

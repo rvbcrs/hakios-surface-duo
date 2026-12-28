@@ -21,7 +21,11 @@
 	// "slpi-sm8150" (2026-12-22): the sensor DSP, for how the two halves are folded; adsp_step=N, or adsp=1 with
 	// sensors=2 (tools/hakios_ram.py --sensors); adsp { } below.
 	// "ddr-rpmh" (2026-12-25): the memory's bandwidth asked of RPMh, boot-arg ddr=2 (ddr=1 only looks).
-	features = "touch-spi-hid", "gpu-a660", "cpufreq-epss", "battery-bq27742", "modem-sm8150", "wifi-wcn3990", "buttons-pmic", "slpi-sm8150", "ddr-rpmh";
+	// "bluetooth-wcn3990" (2026-12-27): the Bluetooth half of the Wi-Fi radio's chip, on a UART, boot-arg bt=N; its wiring is
+	// in the driver (board/bt_wcn6750.c).
+	// "speaker-wcd9340" (2026-12-27): the phone's one speaker, a WSA881x amplifier behind the WCD9340 codec on the audio DSP's
+	// SLIMbus, boot-args dsp_audio=1 sound=N; pins and channels are in the drivers (board/slimbus.c, board/wcd9340.c).
+	features = "touch-spi-hid", "gpu-a660", "cpufreq-epss", "battery-bq27742", "modem-sm8150", "wifi-wcn3990", "buttons-pmic", "slpi-sm8150", "ddr-rpmh", "bluetooth-wcn3990", "speaker-wcd9340";
 
 	// The Wi-Fi radio (Linux sm8150.dtsi wifi@18800000, qcom,wcn3990-wifi).
 	wifi {
@@ -74,11 +78,14 @@
 
 	// The sensor DSP (SLPI), for the feature "slpi-sm8150": qcom,ssc@5c00000 of the tree, its memory-region
 	// pil_slpi_region. Its image, slpi.mdt and its parts, is the phone's own: the loader reads it from the modem
-	// partition. (The audio DSP's would be adsp.mdt at 0x8be00000, 0x01a00000 bytes: not started, no sound yet.)
+	// partition. With dsp_audio=1 (tools/hakios_ram.py --audio) the audio DSP is brought up as well, for the sound:
+	// qcom,lpass@17300000, its image adsp.mdt from the same partition, its memory pil_adsp_region (audio-memory).
 	adsp {
 		firmware = "fw";
 		memory = <0x97300000>;
 		memory-size = <0x01400000>;
+		audio-memory = <0x8be00000>;
+		audio-memory-size = <0x01a00000>;
 	};
 
 	// The touch digitizer of both panels, for the feature "touch-spi-hid": Microsoft's HID-over-SPI controller

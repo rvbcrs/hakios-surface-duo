@@ -1,0 +1,633 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: rvbcrs <11782065+rvbcrs@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 07:25:33 +0100
+Subject: [PATCH 55/63] arcturus: draws a later opaque quad covers left out,
+ and tiles tried against sysmem
+
+CoreAnimation fills the whole screen up to four times over in a dear pass and then puts the wallpaper over it: 2.6 of
+5 ms on an Adreno 640. Once an opaque quad is recorded, the earlier draws of the pass that touch no pixel outside it and
+write no attachment it does not have their draw packet turned into a NOP of the same length; the state they set stays.
+Not with depth or stencil, blending, a partial write mask, discard, framebuffer fetch, MSAA, a visibility count or a
+stage that writes memory. The quad's corners are read as it is recorded, only for CoreAnimation's own layer function,
+whose position is a matrix times the vertex. metal_hide=0 draws them all.
+
+A pass of 12 draws or more always went to tiles. Now its like is tried in sysmem too and the cheaper way is kept.
+
+GPU time over the same three minutes of use: 15.3 s before, 13.3 s after.
+---
+ .../include/arcturus-engine/arcturus_engine.h |   5 +
+ .../include/arcturus-engine/command.hpp       |  13 +-
+ .../arcturus/include/arcturus-engine/pm4.hpp  |   2 +
+ .../include/arcturus-engine/render.hpp        |   8 +
+ graphics/arcturus/runtime/ArcturusEngineCA.m  |  24 +++
+ graphics/arcturus/src/c_api.cpp               |   7 +
+ graphics/arcturus/src/command.cpp             |   8 +-
+ graphics/arcturus/src/render.cpp              | 126 +++++++++++-
+ graphics/arcturus/validation/render_test.cpp  | 191 ++++++++++++++++++
+ 9 files changed, 378 insertions(+), 6 deletions(-)
+
+diff --git a/graphics/arcturus/include/arcturus-engine/arcturus_engine.h b/graphics/arcturus/include/arcturus-engine/arcturus_engine.h
+index 728311b2..0f298442 100644
+--- a/graphics/arcturus/include/arcturus-engine/arcturus_engine.h
++++ b/graphics/arcturus/include/arcturus-engine/arcturus_engine.h
+@@ -78,6 +78,8 @@ void arcturus_engine_draw_loads(uint32_t out[256]);
+ /* (registers a tiled draw wrote outside its static state's own group that the group holds: 0 unless something is wrong;
+  * the count cleared) */
+ uint64_t arcturus_engine_draw_static_overlap(void);
++/* (draws left out because a later opaque quad covers them; the count cleared) */
++uint64_t arcturus_engine_draw_hidden(void);
+ /* kGmemVerifyStatics (metal_gmem_off 1 << 27): draws whose static group, found by its key, held other words than the
+  * draw's own -- since the last call; *checked the draws compared, first the first difference's description */
+ uint64_t arcturus_engine_draw_static_mismatch(uint64_t *checked, char *first, size_t size);
+@@ -402,6 +404,9 @@ int arcturus_engine_program_set_vertex_attribute(arcturus_engine_program *progra
+     unsigned buffer_index);
+ int arcturus_engine_program_set_vertex_layout(arcturus_engine_program *program, unsigned buffer_index, unsigned stride,
+     unsigned step_function, unsigned step_rate);
++/* the vertex function's position is the float4x4 at [[buffer(BUFFER_INDEX)]] times its attribute 0, a float4, and nothing
++ * else: draws that a later opaque quad of such a program covers are then left out (CommandBuffer::hideUnder) */
++void arcturus_engine_program_set_quad_matrix(arcturus_engine_program *program, unsigned buffer_index);
+ /* colour attachment 0's blend (MTLRenderPipelineColorAttachmentDescriptor), Metal's numbers: ENABLED (blendingEnabled),
+  * RGB_OP / ALPHA_OP (MTLBlendOperation), the four factors (MTLBlendFactor; the Source1 ones refused at the draw: no
+  * dual-source blending), WRITE_MASK (MTLColorWriteMask: Red 8, Green 4, Blue 2, Alpha 1). Off with the mask 0xf until
+diff --git a/graphics/arcturus/include/arcturus-engine/command.hpp b/graphics/arcturus/include/arcturus-engine/command.hpp
+index ab40aec6..5745b0f4 100644
+--- a/graphics/arcturus/include/arcturus-engine/command.hpp
++++ b/graphics/arcturus/include/arcturus-engine/command.hpp
+@@ -164,7 +164,7 @@ public:
+     // What the buffer holds, counted as it is recorded: passes opened (each a pass start, its flushes and the wait for
+     // idle at its tail, which is a fixed cost whatever is drawn), the draws in them, and dispatches, copies and clears
+     // (each a pass of its own). What a frame's GPU time goes to is read off these beside the time (metal_fps).
+-    struct Counts { uint32_t passes = 0, draws = 0, dispatches = 0, copies = 0, clears = 0, gmemPasses = 0, tiles = 0, binnedPasses = 0; };   // (gmemPasses of the passes drawn in tiles, binnedPasses of those binned)
++    struct Counts { uint32_t passes = 0, draws = 0, dispatches = 0, copies = 0, clears = 0, gmemPasses = 0, tiles = 0, binnedPasses = 0, hidden = 0; };   // (gmemPasses of the passes drawn in tiles, binnedPasses of those binned, hidden of the draws not drawn: CommandBuffer::hideUnder)
+     const Counts& counts() const { return counts_; }
+     // With profiling on, the command processor writes its always-on counter (CP_ALWAYS_ON_COUNTER, 19.2 MHz) at the start
+     // of each pass and after its tail -- whose wait for idle makes the end the end -- for the first kMaxProfiled passes:
+@@ -460,9 +460,15 @@ private:
+         uint64_t staticSet = 0;
+         bool nonStatic = false;     // a draw of the pass went into the groups by register: no static group after it (render.cpp)
+         bool lastFetched = false;   // the last draw read its attachments (render::encodeInPass's AFTER_FETCH for the next)
++        // the draws so far, for a later one that covers them (hideUnder): where each one's draw packet is, in the stream the
++        // draws go to and in SYS_STREAM, the pixels it can touch, the attachments it writes, and whether it must stay
++        struct Drawn { size_t at, sysAt; uint32_t area[4], writes; bool fetches, stays; };
++        std::vector<Drawn> drawn;
+         bool wroteSsbo = false;     // a shader wrote via UCHE/stib (needs CACHE_FLUSH_TS on close even before commit)
+     };
+     void closePass(bool flushCache = false);
++    // the draw just recorded, against the pass's earlier ones: those nothing is seen of once it is drawn are not drawn
++    void hideUnder(const Program& program, const RenderPass& pass, const Draw& d, const Bindings& vsBindings);
+     // a draw's words onto a pass in tiles with its state in draw-state groups (render.cpp; OpenPass::DrawGroup)
+     // (a draw's static state for appendGrouped: the place of its group in the pass's statics, or -1 and its words to make
+     // one of, with its key and the key's hash)
+@@ -616,7 +622,10 @@ public:
+     // 0 nothing: the draws decide. The bar counts draws, not what they cover: backboardd's passes over Maps, a handful of
+     // full-screen layers each, took 7 to 9 ms in sysmem (every layer read and written through memory) and stayed there.
+     // The dearer mode is tried again every kLikeRetry-th time, what a pass costs drifting.
+-    int likeVerdict(uint64_t key);
++    // TILED, the draws alone say tiles: -1 sysmem -- its like measured cheaper there by a tenth, or timed in tiles and never
++    // tried in sysmem. On the Adreno 640 the home screen's pass of 49 draws took 2.8 ms in sysmem, 4.4 in its 34 tiles.
++    // One that is dearer in sysmem is not tried there again: a path renderer's pass can take a third of a second.
++    int likeVerdict(uint64_t key, bool tiled = false);
+     static constexpr double kHeavySysmemUs = 2000;
+     static constexpr uint32_t kLikeRetry = 32;
+     // What tells passes into one kind of target apart: the draws the pass at that place in a command buffer (the Nth into
+diff --git a/graphics/arcturus/include/arcturus-engine/pm4.hpp b/graphics/arcturus/include/arcturus-engine/pm4.hpp
+index 004dcf6d..5d59c2a7 100644
+--- a/graphics/arcturus/include/arcturus-engine/pm4.hpp
++++ b/graphics/arcturus/include/arcturus-engine/pm4.hpp
+@@ -73,6 +73,8 @@ class Stream {
+ public:
+     void registers(uint32_t reg, const uint32_t* values, uint32_t count);
+     void nop(uint32_t words = 0);
++    // the packet whose header is at word AT, written already, made one the command processor steps over
++    void drop(size_t at) { words_[at] = type7(kNop, decode(words_[at]).count); }
+     void waitForIdle();
+     void waitMemWrites();
+     void waitForMe();
+diff --git a/graphics/arcturus/include/arcturus-engine/render.hpp b/graphics/arcturus/include/arcturus-engine/render.hpp
+index 91782fb2..95918d13 100644
+--- a/graphics/arcturus/include/arcturus-engine/render.hpp
++++ b/graphics/arcturus/include/arcturus-engine/render.hpp
+@@ -250,6 +250,10 @@ struct Program {
+     // found in the NIR: a stage that only reads them may be replayed tile by tile (gmemDrawOk). A program not made by
+     // linkProgram says all: unknown is taken as writing.
+     uint8_t ssboWrites = 3;
++    // the [[buffer(n)]] of a VS whose position is the float4x4 there times its attribute 0, a float4, and nothing else
++    // (the plug-in knows CoreAnimation's by name): what a quad of it covers can be told on the processor
++    // (render::quadCover). -1: not known
++    int8_t quadMatrix = -1;
+ };
+ 
+ namespace render {
+@@ -591,6 +595,10 @@ bool gmemShare(GmemPlan* plan, uint32_t touched);
+ // the pixels a draw can touch, X0 Y0 X1 Y1 inclusive: its viewport clamped to the window, within its scissor (both as
+ // encodeInPass writes them); false for a draw it would refuse for them
+ bool drawArea(const RenderPass& pass, const Draw& draw, uint32_t area[4]);
++// the pixels DRAW covers, every one of them, X0 Y0 X1 Y1 inclusive: a quad of two triangles, its edges along the target's,
++// of a program whose position is known (Program::quadMatrix), read from its buffers as they are now. False when it is
++// anything else or it cannot be told.
++bool quadCover(const Program& program, const RenderPass& pass, const Draw& draw, const Bindings& vsBindings, uint32_t area[4]);
+ // what CommandQueue::preferGmem knows a pass by: its window and its attachments' formats, hashed, never 0
+ uint64_t tuneKeyOf(const RenderPass& pass);
+ // the colour attachments a draw of PROGRAM writes into, as a mask: a slot the stage writes, with an attachment, and a
+diff --git a/graphics/arcturus/runtime/ArcturusEngineCA.m b/graphics/arcturus/runtime/ArcturusEngineCA.m
+index a320940b..b425024c 100644
+--- a/graphics/arcturus/runtime/ArcturusEngineCA.m
++++ b/graphics/arcturus/runtime/ArcturusEngineCA.m
+@@ -4270,6 +4270,25 @@ hm_vertex_descriptor_fetch(MTLVertexDescriptor *vd)
+ 	return nil;
+ }
+ 
++/* CoreAnimation's own vertex function for a layer, whatever it was specialised as (VfxXh, VfxU10Xh, ...: the library's name
++ * stays in its AIR): its position is the matrix at buffer 2 times attribute 0, and nothing else (QuartzCore's
++ * default.metallib in iOS 27.2). Draws under a later opaque quad of it are left out by the core; boot-arg metal_hide=0
++ * draws them. */
++static BOOL
++hm_hides(id function)
++{
++	static int on = -1;
++	SEL bitcode = sel_getUid("bitcodeData");
++
++	if (on < 0) {
++		char val[16] = "";
++		on = !(hm_boot_arg_value("metal_hide=", val, sizeof(val)) && atoi(val) == 0);
++	}
++	if (!on || ![[function name] hasPrefix:@"Vfx"] || ![function respondsToSelector:bitcode]) return NO;
++	NSData *air = ((NSData *(*)(id, SEL))objc_msgSend)(function, bitcode);
++	return air != nil && (memmem([air bytes], [air length], "fixed_vert_lph_spc", 18) != NULL || memmem([air bytes], [air length], "fixed_vert_lpf_spc", 18) != NULL);
++}
++
+ /* The descriptor's attributes and layouts, Metal's numbers straight through (arcturus_engine.h): every slot, described or
+  * not, so that a pipeline state made from a reused descriptor carries no stale attribute. NO with the core's sentence. */
+ static BOOL
+@@ -4559,6 +4578,9 @@ hm_linked_of(MTLRenderPipelineDescriptor *d, NSString *label, arcturus_engine_li
+ 		arcturus_engine_program_free(program);
+ 		return [self hakiosRefuse:error what:"a render pipeline" why:why2];
+ 	}
++	if (hm_hides([descriptor vertexFunction])) {
++		arcturus_engine_program_set_quad_matrix(program, 2);
++	}
+ 	{
+ 		MTLRenderPipelineColorAttachmentDescriptor *c0 = [[descriptor colorAttachments] objectAtIndexedSubscript:0];
+ 
+@@ -8448,6 +8470,8 @@ hm_fps_note(BOOL present, double gpu, double latency, arcturus_engine_cb *cb)
+ 				 "%u given up and kept, %u freed\n", made, bytes >> 10, reused, hm_memoryless_stat.made, hm_memoryless_stat.again,
+ 				 hm_memoryless_stat.kept, hm_memoryless_stat.freed);
+ 			memset(&hm_memoryless_stat, 0, sizeof(hm_memoryless_stat));
++			const uint64_t hidden = arcturus_engine_draw_hidden();
++			if (hidden != 0) hm_print("fps: ... %llu draws left out, a later quad over them\n", (unsigned long long)hidden);
+ 			if (hm_paths_stat.cut + hm_paths_stat.left + hm_paths_stat.asIs + hm_paths_stat.fills != 0) {
+ 				hm_print("fps: ... paths: %u path_blit/path_clear cut to %u rectangles, %u left out, %u as they came; the whole mask marked "
+ 					 "%u times (the last by %s)\n", hm_paths_stat.cut, hm_paths_stat.rects, hm_paths_stat.left, hm_paths_stat.asIs,
+diff --git a/graphics/arcturus/src/c_api.cpp b/graphics/arcturus/src/c_api.cpp
+index f490cb8e..9a133a50 100644
+--- a/graphics/arcturus/src/c_api.cpp
++++ b/graphics/arcturus/src/c_api.cpp
+@@ -35,6 +35,7 @@ extern std::atomic<uint64_t> draws, wordsIn, regPackets, regPacketsKept, regsHel
+     groupsBuilt, wordsToGpu, joined, contentWords;
+ extern std::atomic<uint64_t> builtBy[8], wordsBy[8], segWordsBy[8];
+ extern uint32_t changed[0x10000], loads[256];
++extern std::atomic<uint64_t> hidden;
+ extern std::atomic<uint64_t> staticOverlap;
+ extern std::atomic<uint64_t> staticChecked, staticMismatch;
+ extern std::mutex staticMismatchLock;
+@@ -1498,6 +1499,7 @@ arcturus_engine_program* specializeOf(arcturus_engine_program* base, const void*
+     }
+     // the pipeline's own state, which the base was given after it was linked
+     p->program.vertexDescriptor = was.vertexDescriptor;
++    p->program.quadMatrix = was.quadMatrix;
+     p->program.blend = was.blend;
+     for (uint32_t i = 0; i + 1 < kMaxColorOutputs; i++) p->program.moreBlend[i] = was.moreBlend[i];
+     p->program.samples = was.samples;
+@@ -1604,6 +1606,10 @@ int arcturus_engine_program_set_vertex_layout(arcturus_engine_program* p, unsign
+     return 0;
+ }
+ 
++void arcturus_engine_program_set_quad_matrix(arcturus_engine_program* p, unsigned bufferIndex) {
++    if (bufferIndex < kMaxVertexBuffers) p->program->program.quadMatrix = int8_t(bufferIndex);
++}
++
+ void arcturus_engine_program_set_blend(arcturus_engine_program* p, int enabled, unsigned rgbOp, unsigned alphaOp, unsigned srcRgb, unsigned dstRgb,
+                                     unsigned srcAlpha, unsigned dstAlpha, unsigned writeMask) {
+     arcturus_engine_program_set_blend_at(p, 0, enabled, rgbOp, alphaOp, srcRgb, dstRgb, srcAlpha, dstAlpha, writeMask);
+@@ -2067,6 +2073,7 @@ void arcturus_engine_draw_loads(uint32_t out[256]) {
+     for (int i = 0; i < 256; i++) out[i] = d::loads[i], d::loads[i] = 0;
+ }
+ 
++uint64_t arcturus_engine_draw_hidden(void) { return arcturus::engine::drawstats::hidden.exchange(0, std::memory_order_relaxed); }
+ uint64_t arcturus_engine_draw_static_overlap(void) { return arcturus::engine::drawstats::staticOverlap.exchange(0, std::memory_order_relaxed); }
+ uint64_t arcturus_engine_draw_static_mismatch(uint64_t* checked, char* first, size_t size) {
+     namespace ds = arcturus::engine::drawstats;
+diff --git a/graphics/arcturus/src/command.cpp b/graphics/arcturus/src/command.cpp
+index d781e559..779b140f 100644
+--- a/graphics/arcturus/src/command.cpp
++++ b/graphics/arcturus/src/command.cpp
+@@ -415,9 +415,15 @@ bool CommandQueue::preferGmem(uint64_t key) {
+     return t.passes % (ratio > 1.5 ? 64 : 16) == 0 ? !better : better;
+ }
+ 
+-int CommandQueue::likeVerdict(uint64_t key) {
++int CommandQueue::likeVerdict(uint64_t key, bool tiled) {
+     std::lock_guard<std::mutex> g(lock_);
+     Tune& t = tune_[key];
++    if (tiled) {
++        if (t.runs[1] < 4) return 0;
++        t.passes++;
++        if (t.runs[0] == 0) return t.passes % 8 == 1 ? -1 : 0;
++        return t.us[0] < 0.9 * t.us[1] && t.passes % kLikeRetry != 0 ? -1 : 0;
++    }
+     // (two sysmem times first; count probe passes only once those two exist so async completion never skips the first probe)
+     if (t.runs[0] < 2) return 0;
+     t.passes++;
+diff --git a/graphics/arcturus/src/render.cpp b/graphics/arcturus/src/render.cpp
+index 8774c0bd..d7c69ca5 100644
+--- a/graphics/arcturus/src/render.cpp
++++ b/graphics/arcturus/src/render.cpp
+@@ -2585,6 +2585,67 @@ bool drawArea(const RenderPass& pass, const Draw& draw, uint32_t area[4]) {
+     return true;
+ }
+ 
++bool quadCover(const Program& program, const RenderPass& pass, const Draw& draw, const Bindings& vsBindings, uint32_t area[4]) {
++    // ponytail: a list of two triangles alone, as CoreAnimation draws a layer; strips when something draws with them
++    if (program.quadMatrix < 0 || draw.primitive != Primitive::kTriangle || draw.vertexCount != 6 || draw.instanceCount != 1 || draw.cullMode != 0 ||
++        draw.indirect != nullptr || !drawArea(pass, draw, area)) {
++        return false;
++    }
++    // (N bytes at OFFSET of a buffer into TO: the memory is write-combined, each load of it a trip across the bus)
++    const auto read = [](const Buffer* b, uint64_t offset, void* to, uint64_t n) {
++        if (b == nullptr || b->contents() == nullptr || offset > b->length() || b->length() - offset < n) return false;
++        memcpy(to, static_cast<const uint8_t*>(b->contents()) + offset, n);
++        return true;
++    };
++    const VertexAttribute& a = program.vertexDescriptor.attributes[0];
++    const size_t slot = a.bufferIndex, matrixSlot = size_t(program.quadMatrix);
++    if (a.format != VertexFormat::kFloat4 || slot >= vsBindings.buffers.size() || matrixSlot >= vsBindings.buffers.size()) return false;
++    const VertexLayout& layout = program.vertexDescriptor.layouts[slot];
++    if (layout.step != VertexStep::kPerVertex || layout.stride == 0) return false;
++    float m[16];
++    if (!read(vsBindings.buffers[matrixSlot].buffer, vsBindings.buffers[matrixSlot].offset, m, sizeof m)) return false;
++    uint32_t index[6];
++    for (uint32_t i = 0; i < 6; i++) index[i] = draw.vertexStart + i;
++    if (draw.indexBuffer != nullptr) {
++        uint16_t half[6];
++        if (draw.indexType == 0 ? !read(draw.indexBuffer, draw.indexOffset, half, sizeof half) : !read(draw.indexBuffer, draw.indexOffset, index, sizeof index)) return false;
++        for (uint32_t i = 0; i < 6; i++) index[i] = (draw.indexType == 0 ? half[i] : index[i]) + uint32_t(draw.baseVertex);
++    }
++    double x[6], y[6];
++    for (uint32_t i = 0; i < 6; i++) {
++        float v[4];
++        if (!read(vsBindings.buffers[slot].buffer, vsBindings.buffers[slot].offset + a.offset + uint64_t(index[i]) * layout.stride, v, sizeof v)) return false;
++        double p[4];
++        for (int k = 0; k < 4; k++) p[k] = double(m[k]) * v[0] + double(m[4 + k]) * v[1] + double(m[8 + k]) * v[2] + double(m[12 + k]) * v[3];
++        // (in front of the eye and between the planes, or part of it is clipped away)
++        if (!(p[3] > 0) || !(p[2] >= 0) || !(p[2] <= p[3])) return false;
++        x[i] = draw.viewport.x + (p[0] / p[3] + 1) * 0.5 * draw.viewport.width;
++        y[i] = draw.viewport.y + (1 - p[1] / p[3]) * 0.5 * draw.viewport.height;
++        if (!finite(x[i]) || !finite(y[i])) return false;
++    }
++    const double x0 = *std::min_element(x, x + 6), x1 = *std::max_element(x, x + 6), y0 = *std::min_element(y, y + 6), y1 = *std::max_element(y, y + 6);
++    // each vertex at a corner, each triangle at three of them, and the corners the two leave out across from each other
++    constexpr double kNear = 1.0 / 64, kInside = 1.0 / 16;   // (pixels: how far a corner may be off, and an edge past a pixel's centre must be)
++    uint32_t corners[2] = {0, 0};
++    for (uint32_t i = 0; i < 6; i++) {
++        const bool right = x1 - x[i] <= kNear, low = y1 - y[i] <= kNear;
++        if ((!right && x[i] - x0 > kNear) || (!low && y[i] - y0 > kNear)) return false;
++        corners[i / 3] |= 1u << (uint32_t(right) | uint32_t(low) << 1);
++    }
++    if (!((corners[0] == 0x7 && corners[1] == 0xe) || (corners[0] == 0xe && corners[1] == 0x7) || (corners[0] == 0xb && corners[1] == 0xd) ||
++          (corners[0] == 0xd && corners[1] == 0xb))) {
++        return false;
++    }
++    // the pixels whose centres are inside, of those the draw can touch
++    const double in[4] = {std::ceil(x0 - 0.5 + kInside), std::ceil(y0 - 0.5 + kInside), std::floor(x1 - 0.5 - kInside), std::floor(y1 - 0.5 - kInside)};
++    if (in[0] > area[2] || in[1] > area[3] || in[2] < area[0] || in[3] < area[1]) return false;
++    area[0] = std::max(area[0], uint32_t(std::max(0.0, in[0])));
++    area[1] = std::max(area[1], uint32_t(std::max(0.0, in[1])));
++    area[2] = uint32_t(std::min(double(area[2]), in[2]));
++    area[3] = uint32_t(std::min(double(area[3]), in[3]));
++    return true;
++}
++
+ uint32_t gmemNeeds(const Program& program, const RenderPass& pass) {
+     uint32_t mask = drawnAttachments(program, pass);
+     for (uint32_t i = 0; i < kMaxDrawTextureSlots && i < program.fs.k.numTextureSlots; i++) {
+@@ -3253,6 +3314,7 @@ namespace drawstats {
+ std::atomic<uint64_t> draws{0}, wordsIn{0}, regPackets{0}, regPacketsKept{0}, regsHeld{0}, hintMisses{0}, groupsSeen{0},
+     groupsSameSeg{0}, groupsSameContent{0}, groupsBuilt{0}, wordsToGpu{0}, joined{0}, contentWords{0};
+ std::atomic<uint64_t> builtBy[8], wordsBy[8], segWordsBy[8];   // (by group: built, their contents' words, the draw's own words in them)
++std::atomic<uint64_t> hidden{0};          // (draws under a later opaque quad, not drawn: CommandBuffer::hideUnder)
+ std::atomic<uint64_t> staticOverlap{0};   // (registers a draw's other words wrote that its static group holds: must stay 0)
+ // (kGmemVerifyStatics: draws whose static group was found by the key, those whose own static words differed from the
+ // group's, and the first difference since it was last read)
+@@ -3622,6 +3684,52 @@ bool CommandBuffer::appendGrouped(pm4::Stream& to, const pm4::Stream& from, cons
+     return forgot;
+ }
+ 
++/*
++ * CoreAnimation draws a pass from the back to the front and puts whole layers under others: up to four opaque fills of the
++ * whole screen, one over the other, and then the wallpaper's picture over all of them, 2.6 ms of a pass of 5 on the Duo's
++ * GPU for pixels nobody sees. So once an opaque quad is recorded, the draws before it that touch no pixel outside it and
++ * write no attachment it does not are made packets the command processor steps over. Their state stays: the draws after
++ * count on it. What a draw in between made of such a pixel (a blend, a fetch) the quad covers as well, unless that draw
++ * writes something the quad does not: then nothing before it is touched.
++ */
++void CommandBuffer::hideUnder(const Program& program, const RenderPass& pass, const Draw& d, const Bindings& vsBindings) {
++    OpenPass& p = *open_;
++    if (pass.depth != nullptr || pass.stencil != nullptr) return;   // (what a draw leaves there, a quad's colour does not cover)
++    const std::vector<uint32_t>& words = (p.gmem ? p.bodies : stream_).words();
++    const uint32_t length = d.indexBuffer != nullptr ? 8 : 4, header = pm4::type7(a6xx::CP_DRAW_INDX_OFFSET, length - 1);
++    const auto packetOf = [&](const std::vector<uint32_t>& w) { return w.size() >= length && w[w.size() - length] == header ? w.size() - length : ~size_t(0); };
++    OpenPass::Drawn now{packetOf(words), p.dual ? packetOf(p.sysStream.words()) : 0, {}, render::drawnAttachments(program, pass), program.fs.fbRead != 0, false};
++    const bool stores = (program.vs.k.numSsbos != 0 && (program.ssboWrites & 1)) || (program.fs.k.numSsbos != 0 && (program.ssboWrites & 2));
++    now.stays = stores || d.visibilityMode != 0 || d.indirect != nullptr || now.at == ~size_t(0) || now.sysAt == ~size_t(0) || !render::drawArea(pass, d, now.area);
++
++    bool opaque = now.writes != 0 && !program.fs.hasKill && !now.fetches && !program.fs.writesSmask && !program.fs.dualSrcBlend && program.samples <= 1;
++    for (uint32_t i = 0; opaque && i < kMaxColorOutputs; i++) {
++        const ColorBlend& b = i == 0 ? program.blend : program.moreBlend[i - 1];
++        if (now.writes >> i & 1) opaque = !b.enabled && (b.writeMask & 0xf) == 0xf;
++    }
++    const auto under = [](const OpenPass::Drawn& e, const uint32_t area[4], uint32_t writes) {
++        return !e.stays && (e.writes & ~writes) == 0 && e.area[0] >= area[0] && e.area[1] >= area[1] && e.area[2] <= area[2] && e.area[3] <= area[3];
++    };
++    // (the vertices are read only when there is a draw they may cover)
++    uint32_t cover[4];
++    if (opaque && !now.stays && std::any_of(p.drawn.begin(), p.drawn.end(), [&](const OpenPass::Drawn& e) { return under(e, now.area, now.writes); }) &&
++        render::quadCover(program, pass, d, vsBindings, cover)) {
++        for (size_t i = p.drawn.size(); i-- > 0;) {
++            const OpenPass::Drawn e = p.drawn[i];
++            if (under(e, cover, now.writes)) {
++                (p.gmem ? p.bodies : stream_).drop(e.at);
++                if (p.dual) p.sysStream.drop(e.sysAt);
++                p.drawn.erase(p.drawn.begin() + std::ptrdiff_t(i));
++                counts_.hidden++;
++                drawstats::hidden.fetch_add(1, std::memory_order_relaxed);
++            } else if (e.fetches && (e.stays || (e.writes & ~now.writes) != 0)) {
++                break;
++            }
++        }
++    }
++    p.drawn.push_back(now);
++}
++
+ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const Draw& d, const Bindings& vsBindings, const Bindings& fsBindings,
+                          const render::Options& options) {
+     if (status_ > kEnqueued) {
+@@ -3733,6 +3841,7 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
+         appendStream(stream_, open_->sysStream);
+         open_->sysStream.clear();
+         open_->bodies.clear();
++        open_->drawn.clear();   // (their packets are elsewhere now)
+         open_->dual = open_->gmem = false;
+     }
+     if (joins && open_->gmem && (!tileable || missed)) {
+@@ -3815,14 +3924,21 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
+             const uint32_t tier = last <= 2 ? 0 : last < 12 ? 1 : last < 36 ? 2 : 3;
+             const uint64_t like = (kind * 0x100000001b3ull ^ (uint64_t(ordinal) << 10 | uint64_t(tier) << 8 | 0xa5)) | 1;
+             if (tuning_ && !(gmemOff_ & kGmemByDrawsAlone)) tuneKey = like;
+-            promoted = tuneKey != 0 && plan.samples <= 1 && last >= std::min(gmemMinDraws_, 4u) &&
+-                       (peak == 0 || peak >= std::min(gmemMinDraws_, 4u)) && queue_.likeVerdict(like) > 0;
++            const bool tiled = last >= effMin && !(gmemOff_ & kGmemAlwaysDual);
++            const int verdict = tuneKey != 0 && plan.samples <= 1 && last >= std::min(gmemMinDraws_, 4u) &&
++                                        (peak == 0 || peak >= std::min(gmemMinDraws_, 4u))
++                                    ? queue_.likeVerdict(like, tiled)
++                                    : 0;
++            promoted = verdict > 0;
+             if (promoted) {
+                 // tiles alone: its like's times say so whatever its draws (the bar's other side, as below)
++            } else if (verdict < 0) {
++                gmem = false;
++                gmemWhy_ = "its like took the GPU less in sysmem";
+             } else if (peak != 0 && (largeTarget ? peak <= 1 : peak < effMin / 2)) {
+                 gmem = false;
+                 gmemWhy_ = "its like weighed " + std::to_string(peak) + " at most lately (draws, fetching ones weighted)";
+-            } else if (last >= effMin && !(gmemOff_ & kGmemAlwaysDual)) {
++            } else if (tiled) {
+                 // ...and tiles alone for one whose like cleared the bar last time (and so at its peak): the home screen's
+                 // main pass, some 100 draws every frame, was recorded twice for the one recording closePass then took --
+                 // the second the window server's processor time in the frame's chain, which waits for the GPU and then
+@@ -4217,6 +4333,7 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
+         appendStream(into, body);
+         if (open_->dual) appendStream(open_->sysStream, bodySys);
+     }
++    hideUnder(program, pass, d, *vsb);
+     if (timed) drawStamp(uint32_t(2 * (timedDraws_ - 1) + 1));
+     counts_.draws++;
+     if ((profile_ || tuning_) && !profiled_.empty()) profiled_.back().draws++;
+@@ -4669,6 +4786,7 @@ void CommandBuffer::retirePass() {
+     pm4::Stream bodies = std::move(p.bodies), sys = std::move(p.sysStream), head = std::move(p.headGmem);
+     RegShadow regs = std::move(p.regs), bodyRegs = std::move(p.bodyRegs);
+     std::vector<uint8_t> key = std::move(p.staticKey);
++    std::vector<OpenPass::Drawn> drawn = std::move(p.drawn);
+     OpenPass::DrawGroup groups[OpenPass::kDrawGroups];
+     for (uint32_t g = 0; g < OpenPass::kDrawGroups; g++) groups[g] = std::move(p.groups[g]);
+     p = OpenPass{};
+@@ -4687,6 +4805,8 @@ void CommandBuffer::retirePass() {
+     regs.clear();
+     bodyRegs.clear();
+     key.clear();
++    drawn.clear();
++    p.drawn = std::move(drawn);
+     p.bodies = std::move(bodies);
+     p.sysStream = std::move(sys);
+     p.headGmem = std::move(head);
+diff --git a/graphics/arcturus/validation/render_test.cpp b/graphics/arcturus/validation/render_test.cpp
+index 8e80c3fd..3921af80 100644
+--- a/graphics/arcturus/validation/render_test.cpp
++++ b/graphics/arcturus/validation/render_test.cpp
+@@ -6469,6 +6469,197 @@ TEST(an_odd_dear_time_in_tiles_is_forgotten_at_the_next_cheap_one) {
+     CHECK_EQ(tiles, CommandQueue::kLikeRetry - 1);   // tiles from the one cheap time on
+ }
+ 
++// A quad that covers earlier draws of its pass with a colour of its own for every attachment they wrote: those draws are
++// not drawn. CoreAnimation fills the whole screen up to four times over and then puts the wallpaper over it.
++namespace {
++struct Quads {
++    Rig r;
++    std::shared_ptr<Texture> t = target(r), second = target(r);
++    std::shared_ptr<Buffer> vertices, matrix;
++    RenderPass pass;
++    Program p = attrProgram();
++    Quads() {
++        std::string why;
++        vertices = newBuffer(*r.gpu, 6 * 24, &why);
++        matrix = newBuffer(*r.gpu, 64, &why);
++        pass.color0 = t.get();
++        p.vertexDescriptor.attributes[0] = VertexAttribute{VertexFormat::kFloat4, 0, 0};
++        p.vertexDescriptor.attributes[1].offset = 16;
++        p.vertexDescriptor.layouts[0].stride = 24;
++        p.quadMatrix = 1;
++        // pixels of the 64 x 64 target into clip space, y down
++        const float m[16] = {2.f / 64, 0, 0, 0, 0, -2.f / 64, 0, 0, 0, 0, 1, 0, -1, 1, 0, 1};
++        memcpy(matrix->contents(), m, sizeof m);
++        quad(0, 0, 64, 64);
++    }
++    void quad(float x0, float y0, float x1, float y1) {
++        const float v[6][2] = {{x0, y0}, {x1, y0}, {x0, y1}, {x1, y0}, {x1, y1}, {x0, y1}};
++        for (int i = 0; i < 6; i++) vertex(i, v[i][0], v[i][1]);
++    }
++    void vertex(int i, float x, float y, float z = 0, float w = 1) {
++        const float v[4] = {x, y, z, w};
++        memcpy(static_cast<uint8_t*>(vertices->contents()) + 24 * i, v, sizeof v);
++    }
++    Bindings bound() const {
++        Bindings b;
++        b.buffers = {Binding{vertices.get(), 0}, Binding{matrix.get(), 0}};
++        return b;
++    }
++    // UNDER, then the quad: the draws the GPU made, of 1 + UNDER's
++    uint32_t drawn(const std::vector<std::pair<Program, Draw>>& under, const Program& over, const Draw& d, bool gmem = false) {
++        const uint32_t before = r.fake->stats().draws, tiles = r.fake->stats().tiles;
++        auto cb = r.queue->commandBuffer();
++        render::Options o;
++        cb->setGmem(gmem);
++        for (const auto& [q, e] : under) CHECK(cb->draw(q, pass, e, bound(), Bindings{}, o));
++        CHECK(cb->draw(over, pass, d, bound(), Bindings{}, o));
++        cb->commit();
++        cb->waitUntilCompleted();
++        CHECK(cb->status() == CommandBuffer::kCompleted);
++        CHECK_EQ(r.fake->stats().faults, 0u);
++        CHECK_EQ(r.fake->stats().tiles != tiles, gmem);
++        const uint32_t n = r.fake->stats().draws - before;
++        CHECK_EQ(cb->counts().hidden, uint32_t(under.size()) + 1 - n);
++        return n;
++    }
++};
++}  // namespace
++
++TEST(a_draw_under_an_opaque_quad_is_not_drawn) {
++    Quads q;
++    const Draw d = wholeDraw(6);
++    const std::pair<Program, Draw> fill{q.p, d};
++    CHECK_EQ(q.drawn({fill, fill, fill, fill}, q.p, d), 1u);
++    CHECK_EQ(q.drawn({fill, fill, fill, fill}, q.p, d, true), 1u);   // (in tiles as well)
++
++    // a quad whose edges run up to the last pixels' centres and no further leaves those pixels alone
++    q.quad(0.001f, 0, 63.999f, 64);
++    CHECK_EQ(q.drawn({fill}, q.p, d), 1u);
++    q.quad(0, 0, 63.5f, 64);
++    CHECK_EQ(q.drawn({fill}, q.p, d), 2u);
++    // half the target: what is drawn there alone goes
++    q.quad(0, 0, 32, 64);
++    Draw left = d, right = d;
++    left.scissor = Scissor{0, 0, 32, 64};
++    right.scissor = Scissor{16, 0, 32, 64};
++    CHECK_EQ(q.drawn({fill, {q.p, left}, {q.p, right}}, q.p, d), 3u);
++    // the quad's own scissor
++    q.quad(0, 0, 64, 64);
++    CHECK_EQ(q.drawn({fill, {q.p, left}}, q.p, left), 2u);
++    // turned a quarter, and from indices
++    q.vertex(0, 0, 64), q.vertex(1, 0, 0), q.vertex(2, 64, 64), q.vertex(3, 0, 0), q.vertex(4, 64, 0), q.vertex(5, 64, 64);
++    CHECK_EQ(q.drawn({fill}, q.p, d), 1u);
++    std::string why;
++    auto indices = newBuffer(*q.r.gpu, 64, &why);
++    const uint16_t six[6] = {0, 1, 2, 1, 4, 2};
++    memcpy(indices->contents(), six, sizeof six);
++    Draw indexed = d;
++    indexed.indexBuffer = indices.get();
++    CHECK_EQ(q.drawn({{q.p, indexed}, fill}, q.p, indexed), 1u);
++}
++
++TEST(a_draw_that_may_show_under_a_quad_is_drawn) {
++    Quads q;
++    const Draw d = wholeDraw(6);
++    const std::pair<Program, Draw> fill{q.p, d};
++    // the shape: not a quad's two triangles, turned a little, behind the eye or past the far plane, one side only
++    q.vertex(5, 1, 1);
++    CHECK_EQ(q.drawn({fill}, q.p, d), 2u);
++    q.quad(0, 0, 64, 64);
++    q.vertex(3, 0, 0), q.vertex(4, 64, 0), q.vertex(5, 0, 64);   // (the same half twice)
++    CHECK_EQ(q.drawn({fill}, q.p, d), 2u);
++    q.quad(0, 0, 64, 64);
++    q.vertex(4, 64, 64, 2);
++    CHECK_EQ(q.drawn({fill}, q.p, d), 2u);
++    q.vertex(4, 64, 64, 0, -1);
++    CHECK_EQ(q.drawn({fill}, q.p, d), 2u);
++    q.vertex(4, 128, 128, 0, 2);   // (farther off and as much larger: the same pixels)
++    CHECK_EQ(q.drawn({fill}, q.p, d), 1u);
++    q.quad(0, 0, 64, 64);
++    Draw culled = d;
++    culled.cullMode = 2;
++    CHECK_EQ(q.drawn({fill}, q.p, culled), 2u);
++    CHECK_EQ(q.drawn({fill}, q.p, wholeDraw(3)), 2u);
++    Program unknown = q.p;
++    unknown.quadMatrix = -1;
++    CHECK_EQ(q.drawn({fill}, unknown, d), 2u);
++    // the colour: blended, part of the channels, pixels thrown away
++    Program blended = q.p, part = q.p, kills = q.p;
++    blended.blend.enabled = true;
++    blended.blend.dstRgb = 5;
++    part.blend.writeMask = 0xe;
++    kills.fs.hasKill = 1;
++    CHECK_EQ(q.drawn({fill}, blended, d), 2u);
++    CHECK_EQ(q.drawn({fill}, part, d), 2u);
++    CHECK_EQ(q.drawn({fill}, kills, d), 2u);
++    CHECK_EQ(q.drawn({{blended, d}, {part, d}, {kills, d}}, q.p, d), 1u);   // (under it any of them goes)
++    // a quad that reads what is there first, and a draw that does under one
++    Program reads = q.p;
++    reads.fs = kernels::tri_fb_fs_air;
++    CHECK_EQ(q.drawn({fill}, reads, d), 2u);
++    CHECK_EQ(q.drawn({fill, {reads, d}}, q.p, d), 1u);
++    // an attachment the quad does not write
++    q.pass.more[0].texture = q.second.get();
++    Program both = q.p;
++    both.fs.numColorOutputs = 2;
++    both.fs.colorRegid[1] = both.fs.colorRegid[0];
++    both.fs.colorHalf[1] = both.fs.colorHalf[0];
++    CHECK_EQ(q.drawn({{both, d}}, q.p, d), 2u);
++    CHECK_EQ(q.drawn({fill, {both, d}}, both, d), 1u);
++    q.pass.more[0].texture = nullptr;
++    // a count of the pixels drawn
++    std::string why;
++    auto vis = newBuffer(*q.r.gpu, 64, &why);
++    Draw counted = d;
++    counted.visibilityMode = 2;
++    counted.visibility = vis.get();
++    CHECK_EQ(q.drawn({{q.p, counted}}, q.p, d), 2u);
++}
++
++// ...and the other way round: a pass its draws alone would tile (TILED) is tried in sysmem once its times in tiles are
++// known, and drawn there while that is the cheaper; tiles are tried again now and then. One that proved dearer in sysmem
++// is not tried there again: a pass of the path renderer's costs a third of a second there
++TEST(a_pass_of_enough_draws_goes_to_sysmem_while_its_like_is_cheaper_there) {
++    Rig r;
++    const uint64_t key = 0x4001, dear = 0x5001;
++    const auto sysmem = [&](uint64_t k, uint32_t times) {
++        uint32_t n = 0;
++        for (uint32_t i = 0; i < times; i++) n += r.queue->likeVerdict(k, true) < 0;
++        return n;
++    };
++    CHECK_EQ(sysmem(key, 32), 0u);     // nothing known: its draws decide
++    for (int i = 0; i < 4; i++) r.queue->tuned(key, true, 4400);
++    CHECK_EQ(sysmem(key, 32), 4u);     // every eighth time until a time comes back
++    r.queue->tuned(key, false, 2800);
++    CHECK_EQ(sysmem(key, CommandQueue::kLikeRetry), CommandQueue::kLikeRetry - 1);   // sysmem, tiles again once
++    for (int i = 0; i < 12; i++) r.queue->tuned(key, false, 9000);   // (sysmem grew dear: its average follows)
++    CHECK_EQ(sysmem(key, 4 * CommandQueue::kLikeRetry), 0u);
++    for (int i = 0; i < 4; i++) r.queue->tuned(dear, true, 5000);
++    r.queue->tuned(dear, false, 293000);
++    CHECK_EQ(sysmem(dear, 4 * CommandQueue::kLikeRetry), 0u);
++
++    // and a command buffer goes by it
++    auto t = target(r);
++    RenderPass a;
++    a.color0 = t.get();
++    const uint64_t like = (render::tuneKeyOf(a) * 0x100000001b3ull ^ (1u << 8 | 0xa5)) | 1;   // (place 0, 3 to 11 draws)
++    for (const uint32_t want : {1u, 1u, 0u}) {
++        if (want == 0) {
++            for (int i = 0; i < 4; i++) r.queue->tuned(like, true, 1000);
++            r.queue->tuned(like, false, 1e-6);
++        }
++        auto cb = r.queue->commandBuffer();
++        cb->setGmemMinDraws(8);
++        cb->setGmemTuned(true);
++        for (int i = 0; i < 10; i++) CHECK(cb->draw(flatProgram(), a, wholeDraw(6), Bindings{}, Bindings{}));
++        cb->commit();
++        cb->waitUntilCompleted();
++        CHECK(cb->status() == CommandBuffer::kCompleted);
++        CHECK_EQ(cb->counts().gmemPasses, want);
++    }
++    CHECK_EQ(r.fake->stats().faults, 0u);
++}
++
+ TEST(the_queue_picks_gmem_or_sysmem_by_what_each_cost_a_target) {
+     Rig r;
+     CHECK(!r.queue->preferGmem(1));   // nothing known: sysmem tried
