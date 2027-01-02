@@ -24,8 +24,8 @@ def commit(directory, name):
 
 class HakiosToolTests(unittest.TestCase):
     def test_reads_the_pin(self):
-        url, ref, commit_id = hakios.read_pin(ROOT / 'sources.json')
-        self.assertEqual((url, ref), ('https://github.com/oosexgang/hakios-xnu-kernel', 'common'))
+        url, commit_id = hakios.read_pin(ROOT / 'sources.json')
+        self.assertEqual(url, 'https://github.com/oosexgang/hakios-xnu-kernel')
         self.assertEqual(commit_id, 'af2c28996adea7dabcc63fe323a8170e1e8b9dd3')
 
     def test_patches_in_numeric_order_only(self):
@@ -47,6 +47,20 @@ class HakiosToolTests(unittest.TestCase):
         source = (ROOT / 'tools/hakios.py').read_text()
         for word in ('fastboot', 'adb'):
             self.assertNotIn(word, source)
+
+    def test_fetches_a_pin_that_no_branch_has_any_more(self):
+        with tempfile.TemporaryDirectory() as name:
+            upstream, checkout = Path(name) / 'upstream', Path(name) / 'build' / 'checkout'
+            upstream.mkdir()
+            git(upstream, 'init', '-q', '-b', 'common')
+            pin = commit(upstream, 'a')
+            git(upstream, 'checkout', '-q', '--orphan', 'rel')
+            commit(upstream, 'b')
+            git(upstream, 'branch', '-q', '-D', 'common')
+            hakios.fetch_pin(checkout, str(upstream), pin)
+            self.assertEqual(git(checkout, 'rev-parse', pin + '^{commit}'), pin)
+            upstream.rename(Path(name) / 'gone')
+            hakios.fetch_pin(checkout, str(upstream), pin)      # there already: upstream is not asked again
 
     def test_check_base_accepts_duo1_on_the_pin(self):
         with tempfile.TemporaryDirectory() as name:

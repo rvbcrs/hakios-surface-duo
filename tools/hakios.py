@@ -29,7 +29,7 @@ NUMBERED = re.compile(r'^(\d{4})-.+\.patch$')
 
 def read_pin(sources):
     entry = json.loads(Path(sources).read_text())['hakios']
-    return entry['url'], entry['ref'], entry['commit']
+    return entry['url'], entry['commit']
 
 
 def ordered_patches(directory):
@@ -55,13 +55,18 @@ def check_base(checkout, commit):
         raise ValueError(f'{BRANCH} does not descend from the pin {commit}')
 
 
+def fetch_pin(checkout, url, commit):
+    """COMMIT in CHECKOUT, asked for by its hash: upstream renames and rewrites its branches."""
+    if not (checkout / '.git').exists():
+        subprocess.run(['git', 'init', '-q', str(checkout)], check=True)
+        _git(checkout, 'remote', 'add', 'origin', url)
+    if not _ok(checkout, 'rev-parse', '--verify', '--quiet', commit + '^{commit}'):
+        subprocess.run(['git', '-C', str(checkout), 'fetch', 'origin', commit], check=True)
+
+
 def prepare(reset=False):
-    url, ref, commit = read_pin(ROOT / 'sources.json')
-    if not (CHECKOUT / '.git').exists():
-        CHECKOUT.parent.mkdir(parents=True, exist_ok=True)
-        subprocess.run(['git', 'clone', '--branch', ref, url, str(CHECKOUT)], check=True)
-    elif not _ok(CHECKOUT, 'rev-parse', '--verify', '--quiet', commit + '^{commit}'):
-        _git(CHECKOUT, 'fetch', 'origin', ref)
+    url, commit = read_pin(ROOT / 'sources.json')
+    fetch_pin(CHECKOUT, url, commit)
     if _git(CHECKOUT, 'status', '--porcelain').strip():
         raise SystemExit('build/hakios has uncommitted changes: commit and export them, or discard them, first')
     exists = _ok(CHECKOUT, 'rev-parse', '--verify', '--quiet', 'refs/heads/' + BRANCH)
@@ -95,7 +100,7 @@ def add_storage():
 
 
 def export():
-    commit = read_pin(ROOT / 'sources.json')[2]
+    _, commit = read_pin(ROOT / 'sources.json')
     check_base(CHECKOUT, commit)
     PATCHES.mkdir(parents=True, exist_ok=True)
     for old in ordered_patches(PATCHES):

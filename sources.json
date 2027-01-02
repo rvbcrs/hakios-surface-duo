@@ -68,9 +68,8 @@
   },
   "hakios": {
     "url": "https://github.com/oosexgang/hakios-xnu-kernel",
-    "ref": "common",
     "commit": "af2c28996adea7dabcc63fe323a8170e1e8b9dd3",
-    "note": "Active base since 2026-12-11: HakiOS kernel, loader, OpenDuet and Darwin 27 user space. Cloned into build/hakios; our changes are vendor/patches/hakios on branch duo1."
+    "note": "Active base since 2026-12-11: HakiOS kernel, loader, OpenDuet and Darwin 27 user space. Fetched into build/hakios by its hash: upstream's branch common is gone and its history was rewritten (seen 2027-01-02). Our changes are vendor/patches/hakios on branch duo1."
   },
   "hackios_uefi": {
     "url": "https://github.com/oosexgang/xnu-uefi",
